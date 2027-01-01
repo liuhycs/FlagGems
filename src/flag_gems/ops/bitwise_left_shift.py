@@ -17,28 +17,43 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _left_shift(a, b):
+    # ATen defines out-of-range or negative shift counts as 0 (CPU semantics);
+    # the raw Triton shift wraps the count modulo the width instead.  Use a
+    # zero/one mask multiply rather than tl.where: a scalar-condition tl.where
+    # around a shift does not lower on the Ascend backend.
+    bits: tl.constexpr = a.dtype.primitive_bitwidth
+    bi = b.to(tl.int32)
+    valid = (bi >= 0) & (bi < bits)
+    mask = valid.to(a.dtype)
+    safe_b = b.to(a.dtype)
+    return (a << safe_b) * mask
+
+
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_left_shift_kernel(a, b):
-    return a << b
+    return _left_shift(a, b)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_left_shift_scalar_kernel(a, b):
-    return a << b
+    return _left_shift(a, b)
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_left_shift_scalar_tensor_kernel(a, b):
-    return a << b
+    return _left_shift(a, b)
 
 
 def _left_shift_kernel_for(self, other):
