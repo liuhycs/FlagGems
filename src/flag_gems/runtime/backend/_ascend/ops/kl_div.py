@@ -571,7 +571,10 @@ def kl_div(self, target, reduction=1, log_target=False):
 
     nblocks = triton.cdiv(n, _PART_BLOCK)
     nv = _vector_cores()
-    half = (inp.dtype == target.dtype) and (inp.dtype == torch.float16)
+    # fp16 inputs: compute the elementwise math in fp32 (matching the CPU
+    # reference, which accumulates in wide precision) instead of rounding each
+    # half op to fp16, which shifts the reduced scalar by ~1 ulp.
+    half = False
     if _flat_pair(inp, target):
         if n <= _SINGLE_MAX:
             _kl_div_reduce_single_kernel[(1,)](
