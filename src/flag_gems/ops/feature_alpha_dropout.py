@@ -93,7 +93,11 @@ def feature_alpha_dropout(input, p=0.5, train=True):
     if p == 0.0 or not train or input.numel() == 0:
         return input
     if p == 1.0:
-        return input * 0
+        # Match ATen: allocate with empty_like (preserves a non-contiguous
+        # dense input's strides) and keep signed zeros / NaN semantics of x*0.
+        out = torch.empty_like(input)
+        out.copy_(input * 0)
+        return out
     if input.ndim < 2:
         raise RuntimeError(
             "Feature dropout requires at least 2 dimensions in the input"

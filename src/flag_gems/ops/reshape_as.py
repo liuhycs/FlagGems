@@ -86,28 +86,40 @@ def _tile_copy_kernel(
     ``(BM, BN)`` so the contiguous axis feeds the store. Offsets are int64
     throughout, so no size limit beyond the allocator applies.
     """
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    pid_b = tl.program_id(2)
+    # One flat program id that grid-strides over the (batch, tile_m, tile_n)
+    # space.  Ascend miscomputes program_id(2) on some multi-dimensional grids
+    # and the 3D product can exceed coreDim, so keep a single axis.
+    num_m = tl.cdiv(M, BM)
+    num_n = tl.cdiv(N, BN)
+    num_mn = num_m * num_n
+    total = B * num_mn
+    for pid in range(tl.program_id(0), total, tl.num_programs(0)):
+        pid_b = pid // num_mn
+        rem = pid - pid_b * num_mn
+        pid_m = rem // num_n
+        pid_n = rem - pid_m * num_n
 
-    offs_m = pid_m * BM + tl.arange(0, BM)
-    offs_n = pid_n * BN + tl.arange(0, BN)
-    mask_nm = (offs_n[:, None] < N) & (offs_m[None, :] < M)
+        offs_m = pid_m * BM + tl.arange(0, BM)
+        offs_n = pid_n * BN + tl.arange(0, BN)
+        mask_nm = (offs_n[:, None] < N) & (offs_m[None, :] < M)
 
-    base_b = pid_b.to(tl.int64)
-    src_off = (
-        offs_m[None, :].to(tl.int64) * sM_src
-        + offs_n[:, None].to(tl.int64) * sN_src
-        + base_b * sB_src
-    )
-    tile = tl.load(src_ptr + src_off, mask=mask_nm)
+        base_b = pid_b.to(tl.int64)
+        src_off = (
+            offs_m[None, :].to(tl.int64) * sM_src
+            + offs_n[:, None].to(tl.int64) * sN_src
+            + base_b * sB_src
+        )
+        tile = tl.load(src_ptr + src_off, mask=mask_nm)
 
-    dst_off = (
-        offs_m[:, None].to(tl.int64) * sM_dst
-        + offs_n[None, :].to(tl.int64) * sN_dst
-        + base_b * sB_dst
-    )
-    tl.store(dst_ptr + dst_off, tl.trans(tile), mask=tl.trans(mask_nm))
+        dst_off = (
+            offs_m[:, None].to(tl.int64) * sM_dst
+            + offs_n[None, :].to(tl.int64) * sN_dst
+            + base_b * sB_dst
+        )
+        # Recompute the destination mask in the transposed orientation; the
+        # transposed load mask can be dropped by the Ascend store lowering.
+        mask_mn = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        tl.store(dst_ptr + dst_off, tl.trans(tile), mask=mask_mn)
 
 
 def _contiguous_strides(shape) -> list:
@@ -198,7 +210,15 @@ def _tile_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
 
     m, n, batch, sM_src, sN_src, sB_src, sM_dst, sN_dst, sB_dst = plan
     bm, bn = _TILE_BY_ELEMENT_SIZE.get(src.element_size(), _DEFAULT_TILE)
-    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn), batch)
+    total_tiles = batch * triton.cdiv(m, bm) * triton.cdiv(n, bn)
+    max_grid = 65535
+    try:
+        from flag_gems.utils.codegen_config_utils import get_codegen_config
+
+        max_grid = get_codegen_config().max_grid_size[0]
+    except Exception:
+        pass
+    grid = (min(total_tiles, max_grid),)
 
     args = (
         src,

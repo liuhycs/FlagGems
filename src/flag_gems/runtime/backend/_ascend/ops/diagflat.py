@@ -65,15 +65,18 @@ def _zero_fill_kernel(out_ptr, total, BLOCK: tl.constexpr):
 def _diag_write_kernel(flat_ptr, out_ptr, n, m, min_off, offset, BLOCK_R: tl.constexpr):
     pid = tl.program_id(0)
     npg = tl.num_programs(0)
-    hi = tl.maximum(n - 1, 0)
-    nblk = tl.cdiv(m, BLOCK_R)
+    # Start at the first row that has a source element and stop at the last
+    # one: with a negative offset the leading lanes are masked off, and the
+    # Ascend 8-bit masked store drops the first active lane when the mask
+    # starts with disabled lanes (dropping element 0 of the diagonal).
+    start = tl.maximum(0, -min_off)
+    last_row = tl.minimum(m, n - min_off)
+    nblk = tl.cdiv(tl.maximum(last_row - start, 0), BLOCK_R)
     for b in range(pid, nblk, npg):
-        rows = b * BLOCK_R + tl.arange(0, BLOCK_R)
+        rows = start + b * BLOCK_R + tl.arange(0, BLOCK_R)
         vi = rows + min_off
-        valid = (rows < m) & (vi >= 0) & (vi < n)
-        vals = tl.load(
-            flat_ptr + tl.minimum(tl.maximum(vi, 0), hi), mask=valid, other=0
-        )
+        valid = rows < last_row
+        vals = tl.load(flat_ptr + tl.minimum(vi, n - 1), mask=valid, other=0)
         tl.store(out_ptr + rows * m + rows + offset, vals, mask=valid)
 
 

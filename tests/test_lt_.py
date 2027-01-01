@@ -97,7 +97,7 @@ def test_lt__value_ranges(shape, dtype, value_range, mixed):
     assert res_out is inp1
     # ref_out carries the upcast reference dtype; the 0/1 payload is compared
     # after casting the result to it.
-    utils.gems_assert_equal(res_out.to(ref_out.dtype), ref_out)
+    utils.gems_assert_equal(res_out.cpu().to(ref_out.dtype), ref_out.cpu())
 
 
 # Scalar params: int scalars cross zero and the negative side; float scalars
@@ -120,7 +120,7 @@ def test_lt_scalar__value_ranges(shape, dtype, value_range, scalar):
     res_out = flag_gems.lt_scalar_(inp, scalar)
 
     assert res_out is inp
-    utils.gems_assert_equal(res_out.to(ref_out.dtype), ref_out)
+    utils.gems_assert_equal(res_out.cpu().to(ref_out.dtype), ref_out.cpu())
 
 
 # ATen has no fp8 lt, so the reference compares the fp32 upcasts: fp8 ordering
@@ -150,7 +150,7 @@ def test_lt__float8(shape, dtype, value_range):
     assert res_out is inp1
     # The in-place result keeps the fp8 receiver dtype holding 0.0/1.0; the
     # comparison payload is the 0/1 cast of that.
-    utils.gems_assert_equal(res_out.to(ref_out.dtype), ref_out)
+    utils.gems_assert_equal(res_out.cpu().to(ref_out.dtype), ref_out.cpu())
 
 
 @pytest.mark.lt_scalar_
@@ -170,7 +170,7 @@ def test_lt_scalar__float8(shape, dtype, value_range, scalar):
     res_out = flag_gems.lt_scalar_(inp, scalar)
 
     assert res_out is inp
-    utils.gems_assert_equal(res_out.to(ref_out.dtype), ref_out)
+    utils.gems_assert_equal(res_out.cpu().to(ref_out.dtype), ref_out.cpu())
 
 
 # Out-of-place fp8 comparisons do work and match the fp32 reference exactly;
