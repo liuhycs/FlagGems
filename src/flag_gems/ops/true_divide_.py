@@ -27,10 +27,18 @@ logger = logging.getLogger(__name__)
 
 # Large masked division tiles exceed the per-thread private-memory limit on C550
 # and hang ppu-llc compilation at BLOCK=16384 on T-Head PPU.
-_BLOCK = 4096 if device.vendor_name in ("metax", "thead") else 16384
-_NUM_WARPS = 1
+if device.vendor_name == "iluvatar":
+    # Iluvatar has 16 SMs; the NVIDIA 48-CTA / num_warps=1 grid leaves the
+    # device under-occupied. A wider grid with 4 warps per CTA matches aten's
+    # bandwidth-bound throughput.
+    _BLOCK = 4096
+    _NUM_WARPS = 4
+    _MAX_GRID = 1024
+else:
+    _BLOCK = 4096 if device.vendor_name in ("metax", "thead") else 16384
+    _NUM_WARPS = 1
+    _MAX_GRID = 48
 _MAXD = 8
-_MAX_GRID = 48
 _INT32_LIMIT = 2**31 - 1
 
 try:  # low-overhead launch path (see below)

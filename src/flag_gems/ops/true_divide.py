@@ -48,6 +48,13 @@ if device.vendor_name == "metax":
     _FLAT_BLOCK = 2048
     _FLAT_CTAS = 1024
     _FLAT_WARPS = 4
+elif device.vendor_name == "iluvatar":
+    # Iluvatar has 16 SMs; the NVIDIA 48-CTA / num_warps=1 grid leaves the
+    # device under-occupied (0.1-0.3x of aten). A wide grid with 4 warps per
+    # CTA matches aten's bandwidth-bound throughput.
+    _FLAT_BLOCK = 4096
+    _FLAT_CTAS = 1024
+    _FLAT_WARPS = 4
 else:
     _FLAT_BLOCK = 16384
     _FLAT_CTAS = 48
