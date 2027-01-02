@@ -129,6 +129,7 @@ from .narrow_copy import narrow_copy
 from .nested_view_from_jagged_copy import _nested_view_from_jagged_copy
 from .nonzero_numpy import nonzero_numpy
 from .not_equal import not_equal
+from .pad import pad
 from .pad_sequence import pad_sequence
 from .permute_copy import permute_copy
 from .pinverse import pinverse
@@ -311,6 +312,7 @@ __all__ = [
     "narrow_copy",
     "nonzero_numpy",
     "not_equal",
+    "pad",
     "pad_sequence",
     "permute_copy",
     "pinverse",
