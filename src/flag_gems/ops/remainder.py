@@ -32,12 +32,16 @@ def _remainder(x, y):
         # Recover fmod(x, +/-inf) before applying the divisor-sign correction.
         finite_x_infinite_y = (tl.abs(y) == float("inf")) & (tl.abs(x) != float("inf"))
         r = tl.where(finite_x_infinite_y, x, r)
-        # fmod carries the dividend sign when its result is zero.
-        r = tl.where(r == 0, x * 0.0, r)
     c1 = r != 0
     c2 = (x < 0) ^ (y < 0)
     result = tl.where(c1 & c2, r + y, r)
     if x.dtype.is_floating() | y.dtype.is_floating():
+        # fmod carries the dividend sign when its result is zero, while
+        # remainder keeps the sign of a zero result from the dividend. Fix the
+        # sign after the divisor-sign correction so a `where` on `r` cannot be
+        # folded into a constant +0.0 by the backend (as happens for fp16 on
+        # some targets).
+        result = tl.where(result == 0, x * 0.0, result)
         # Some low-precision modulo lowerings return infinity for invalid inputs.
         invalid = (x != x) | (y != y) | (tl.abs(x) == float("inf")) | (y == 0)
         result = tl.where(invalid, float("nan"), result)
