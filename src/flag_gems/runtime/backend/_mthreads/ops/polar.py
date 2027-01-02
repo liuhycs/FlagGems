@@ -108,6 +108,14 @@ def polar(abs, angle):
     """MUSA-specialized polar, with semantic-correct fallback."""
     logger.debug("GEMS_MTHREADS POLAR")
 
+    if (
+        torch.is_grad_enabled()
+        and isinstance(abs, torch.Tensor)
+        and isinstance(angle, torch.Tensor)
+        and (abs.requires_grad or angle.requires_grad)
+    ):
+        return default_polar(abs, angle)
+
     if not _supported_dense_input(abs, angle):
         return default_polar(abs, angle)
 
