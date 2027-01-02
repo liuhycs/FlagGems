@@ -35,6 +35,8 @@ def blackman_window_kernel(
     window_length,
     num_blocks,
     scale,
+    c08,
+    c42,
     LOW_PRECISION: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -54,14 +56,18 @@ def blackman_window_kernel(
             # every step. tl.cos requires fp32, so we compute in fp32 but round
             # back to the output dtype after each step to reproduce torch's
             # results bit-for-bit (observable for float16 / bfloat16).
+            # The host pre-rounds the scalar constants for float16 (torch casts
+            # Python scalars to half for half tensors, but keeps them in fp32
+            # for bfloat16 tensors), so the multiplication here is always the
+            # fp32 product of two output-dtype-representable values.
             n = idx.to(dtype).to(tl.float32)  # arange in output dtype
             x = (n * scale).to(dtype).to(tl.float32)  # x = n*(pi/(N-1))
             c2 = tl.cos((x * 2.0).to(dtype).to(tl.float32)).to(dtype).to(tl.float32)
             c4 = tl.cos((x * 4.0).to(dtype).to(tl.float32)).to(dtype).to(tl.float32)
-            t4 = (c4 * 0.08).to(dtype).to(tl.float32)
+            t4 = (c4 * c08).to(dtype).to(tl.float32)
             t2 = (c2 * 0.5).to(dtype).to(tl.float32)
             term = (t4 - t2).to(dtype).to(tl.float32)
-            val = (term + 0.42).to(dtype)
+            val = (term + c42).to(dtype)
         else:
             # fp32 / fp64: compute directly in the native dtype (tl.cos supports
             # both), keeping full precision.
@@ -129,6 +135,20 @@ def blackman_window(
     scale = math.pi / (full_length - 1)
 
     low_precision = dtype in (torch.float16, torch.bfloat16)
+    if low_precision:
+        # torch converts Python scalars to the tensor dtype for half tensors,
+        # while bfloat16 tensor-scalar ops keep the scalar in fp32. Emulate
+        # that by pre-rounding the constants to the output dtype for float16.
+        def _scalar(value):
+            if dtype == torch.float16:
+                return float(torch.tensor(value, dtype=dtype))
+            return value
+
+        scale = _scalar(scale)
+        c08 = _scalar(0.08)
+        c42 = _scalar(0.42)
+    else:
+        c08, c42 = 0.08, 0.42
     # 1024 elements per program: a standard 1D launch block that balances
     # occupancy and register pressure for this elementwise window fill.
     BLOCK_SIZE = 1024
@@ -145,6 +165,8 @@ def blackman_window(
         window_length,
         num_blocks,
         scale,
+        c08,
+        c42,
         low_precision,
         BLOCK_SIZE=BLOCK_SIZE,
     )
