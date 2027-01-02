@@ -216,6 +216,7 @@ from .gather import gather, gather_backward
 from .gcd_ import gcd_
 from .gelu_backward import gelu_backward
 from .geometric import geometric, geometric_
+from .get_scheduler_metadata import get_scheduler_metadata
 from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
@@ -581,6 +582,7 @@ __all__ = [
     "gelu_backward",
     "geometric",
     "geometric_",
+    "get_scheduler_metadata",
     "greater_",
     "grid_sampler_3d",
     "grid_sampler_3d_backward",
