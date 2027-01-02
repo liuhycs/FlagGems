@@ -290,6 +290,7 @@ from .ones import ones
 from .ones_like import ones_like
 from .orgqr import orgqr
 from .ormqr import ormqr
+from .outer import outer
 from .pad import constant_pad_nd, pad
 from .permute_copy import permute_copy
 from .polar import polar
@@ -676,6 +677,7 @@ __all__ = [
     "ones_like",
     "orgqr",
     "ormqr",
+    "outer",
     "pad",
     "permute_copy",
     "polar",
