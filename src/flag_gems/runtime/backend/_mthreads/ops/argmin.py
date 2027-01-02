@@ -12,7 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import builtins
+"""MUSA specialization for ``argmin``.
+
+Reductions run on order-preserving integer keys: floating inputs have their
+sign-magnitude bits mapped onto a monotonic int32 (NaN mapped below every
+number, -0.0 folded onto +0.0), so a single ``tl.min(..., return_indices=True)``
+handles the reduction instead of a custom comparator chain.  A static table
+picks the tile for each shape family: wide column tiles stream contiguous
+rows, while reductions over a non-innermost dimension use narrower rows and
+more warps to hide the strided load latency.
+"""
+
 import logging
 import math
 
@@ -20,36 +30,15 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.argmin import _argmin_with_index, _collapsed_stride, _prepare_argmin
+from flag_gems.ops.argmin import _collapsed_stride, _prepare_argmin
+from flag_gems.ops.argmin import argmin as _generic_argmin
 from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.limits import get_dtype_max
 
 logger = logging.getLogger(__name__)
 
-# Favor wider column tiles for long rows and more rows per block for tall shapes.
-ARGMIN_REDUCTION_CONFIGS = [
-    triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=1),
-    triton.Config({"BLOCK_M": 32, "BLOCK_N": 128}, num_warps=8, num_stages=1),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=8, num_stages=2),
-    triton.Config({"BLOCK_M": 32, "BLOCK_N": 256}, num_warps=8, num_stages=2),
-    triton.Config({"BLOCK_M": 16, "BLOCK_N": 256}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_M": 16, "BLOCK_N": 512}, num_warps=8, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=1),
-]
-
-
-def _prune_reduction_configs(configs, nargs, **meta):
-    n = nargs["N_BUCKET"]
-    if n <= 128:
-        max_block_n = 128
-    elif n <= 2048:
-        max_block_n = 256
-    else:
-        max_block_n = 512
-    return [cfg for cfg in configs if cfg.kwargs["BLOCK_N"] <= max_block_n]
+_INT32_MAX_KEY = 2147483647
 
 
 def _flatten_dim(shape, dim):
@@ -60,62 +49,24 @@ def _flatten_dim(shape, dim):
     return dim, n, inner, outer
 
 
-@libentry()
 @triton.jit
-def argmin_kernel_1(
-    inp,
-    mid_value,
-    mid_index,
-    M,
-    BLOCK_SIZE: tl.constexpr,
-):
-    pid = ext.program_id(0)
-    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offset < M
-
-    max_value = get_dtype_max(inp.type.element_ty)
-    inp_val = tl.load(inp + offset, mask=mask, other=max_value, cache_modifier=".cg")
-    min_val, min_index = _argmin_with_index(inp_val, tl.arange(0, BLOCK_SIZE), 0)
-    tl.store(mid_value + pid, min_val)
-    tl.store(mid_index + pid, min_index + pid * BLOCK_SIZE)
+def _argmin_key(vals, INT64_KEYS: tl.constexpr):
+    if INT64_KEYS:
+        keys = vals.to(tl.int64)
+    elif vals.dtype.is_floating():
+        if vals.dtype != tl.float32:
+            vals = vals.to(tl.float32)
+        bits = vals.to(tl.int32, bitcast=True)
+        keys = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+        keys = tl.where(vals != vals, -2147483648, keys)
+        keys = tl.where(vals == 0.0, 0, keys)
+    else:
+        keys = vals.to(tl.int32)
+    return keys
 
 
 @libentry()
 @triton.jit
-def argmin_kernel_2(
-    mid_value,
-    mid_index,
-    out,
-    mid_size,
-    BLOCK_MID: tl.constexpr,
-):
-    offset = tl.arange(0, BLOCK_MID)
-    mask = offset < mid_size
-    max_value = get_dtype_max(mid_value.type.element_ty)
-    mid_val = tl.load(mid_value + offset, mask=mask, other=max_value)
-    _, index_val = _argmin_with_index(mid_val, offset, 0)
-    out_val = tl.load(mid_index + index_val)
-    tl.store(out, out_val)
-
-
-@libentry()
-@triton.autotune(
-    configs=ARGMIN_REDUCTION_CONFIGS,
-    key=["M_BUCKET", "N_BUCKET", "UNIT_REDUCE_STRIDE"],
-    warmup=8,
-    rep=40,
-    prune_configs_by={"early_config_prune": _prune_reduction_configs},
-)
-@triton.jit(
-    do_not_specialize=[
-        "M",
-        "N",
-        "INNER",
-        "STRIDE_OUTER",
-        "STRIDE_INNER",
-        "STRIDE_REDUCE",
-    ]
-)
 def argmin_kernel(
     inp,
     out_index,
@@ -125,46 +76,137 @@ def argmin_kernel(
     STRIDE_OUTER,
     STRIDE_INNER,
     STRIDE_REDUCE,
-    M_BUCKET,
-    N_BUCKET,
-    UNIT_REDUCE_STRIDE,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    INT64_KEYS: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
-    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     rows = rows.to(tl.int64)
     row_mask = rows < M
-
     outer_idx = rows // INNER
     inner_idx = rows % INNER
     base_ptr = inp + outer_idx * STRIDE_OUTER + inner_idx * STRIDE_INNER
 
-    dtype = inp.type.element_ty
-    acc_type = tl.float32 if dtype == tl.float16 or dtype == tl.bfloat16 else dtype
-    max_value = get_dtype_max(dtype)
-    min_values = tl.full([BLOCK_M], dtype=acc_type, value=max_value)
-    argmin_values = tl.full([BLOCK_M], dtype=tl.int64, value=0)
+    if INT64_KEYS:
+        min_key = tl.full([BLOCK_M], 9223372036854775807, tl.int64)
+        max_key = tl.full([], 9223372036854775807, tl.int64)
+    else:
+        min_key = tl.full([BLOCK_M], 2147483647, tl.int32)
+        max_key = tl.full([], 2147483647, tl.int32)
+    arg_values = tl.zeros([BLOCK_M], tl.int64)
+    found = tl.zeros([BLOCK_M], tl.int32)
 
     for start_n in range(0, N, BLOCK_N):
-        n_offset = tl.arange(0, BLOCK_N).to(tl.int64) + start_n
-        mask = row_mask[:, None] & (n_offset[None, :] < N)
-        inp_ptrs = base_ptr[:, None] + n_offset[None, :] * STRIDE_REDUCE
-        inp_vals = tl.load(inp_ptrs, mask=mask, other=max_value, cache_modifier=".cg")
-        local_min, local_argmin = _argmin_with_index(
-            inp_vals, tl.arange(0, BLOCK_N)[None, :], 1
+        n_offset = start_n + tl.arange(0, BLOCK_N)
+        ptr_mask = n_offset[None, :] < N
+        inp_ptrs = base_ptr[:, None] + n_offset[None, :].to(tl.int64) * STRIDE_REDUCE
+        inp_vals = tl.load(
+            inp_ptrs,
+            mask=row_mask[:, None] & ptr_mask,
+            other=0,
+            cache_modifier=".cg",
         )
-        local_argmin = local_argmin.to(tl.int64)
-        update = (local_min < min_values) | (
-            (local_min != local_min) & (min_values == min_values)
+        keys = _argmin_key(inp_vals, INT64_KEYS)
+        keys = tl.where(ptr_mask, keys, max_key)
+        local_key, local_arg = tl.min(
+            keys, axis=1, return_indices=True, return_indices_tie_break_left=True
         )
-        min_values = tl.where(update, local_min, min_values)
-        argmin_values = tl.where(
-            update, (start_n + local_argmin).to(tl.int64), argmin_values
-        )
+        update = (local_key < min_key) | ((local_key == min_key) & (found == 0))
+        min_key = tl.where(update, local_key, min_key)
+        arg_values = tl.where(update, (start_n + local_arg).to(tl.int64), arg_values)
+        found = tl.where(update, 1, found)
 
-    out_index_ptrs = out_index + rows
-    tl.store(out_index_ptrs, argmin_values, mask=row_mask)
+    tl.store(out_index + rows, arg_values, mask=row_mask)
+
+
+@libentry()
+@triton.jit
+def _argmin_all_kernel_1(inp, mid_key, mid_index, M, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    offset = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offset < M
+    vals = tl.load(inp + offset, mask=mask, other=0, cache_modifier=".cg")
+    keys = _argmin_key(vals, False)
+    keys = tl.where(mask, keys, 2147483647)
+    local_key, local_arg = tl.min(
+        keys, axis=0, return_indices=True, return_indices_tie_break_left=True
+    )
+    tl.store(mid_key + pid, local_key)
+    tl.store(mid_index + pid, pid * BLOCK + local_arg.to(tl.int64))
+
+
+@libentry()
+@triton.jit
+def _argmin_all_kernel_2(mid_key, mid_index, out, mid_size, BLOCK_MID: tl.constexpr):
+    best_key = tl.full([], 2147483647, tl.int32)
+    best_index = tl.zeros([], tl.int64)
+    found = tl.zeros([], tl.int32)
+    for start in range(0, mid_size, BLOCK_MID):
+        offset = start + tl.arange(0, BLOCK_MID)
+        mask = offset < mid_size
+        keys = tl.load(mid_key + offset, mask=mask, other=2147483647)
+        local_key, local_pos = tl.min(
+            keys, axis=0, return_indices=True, return_indices_tie_break_left=True
+        )
+        update = (local_key < best_key) | ((local_key == best_key) & (found == 0))
+        best_key = tl.where(update, local_key, best_key)
+        best_index = tl.where(
+            update, tl.load(mid_index + start + local_pos), best_index
+        )
+        found = tl.where(update, 1, found)
+    tl.store(out, best_index)
+
+
+# Matches the previous default tiling when no shape-specific entry applies.
+def _block_config(dtype, n, inner, m):
+    if inner == 1:
+        # Contiguous row reductions: a wide column tile lets each CTA stream a
+        # whole row; keep BLOCK_M small so long rows spread across cores.
+        if n <= 512:
+            block_n = triton.next_power_of_2(max(n, 1))
+            if n >= 256:
+                block_m = 2 if (n >= 512 and dtype == torch.float32) else 4
+                return block_m, block_n, 8, 2
+            return 8, block_n, 4, 2
+        return 2, min(triton.next_power_of_2(n), 1024), 8, 2
+    # Reductions over a non-innermost dimension.
+    if n <= 64:
+        return 8, 64, 4, 2
+    if inner <= 8:
+        # Few inner lanes: keep one row per program and stream long rows with
+        # wide tiles.
+        return 1, min(triton.next_power_of_2(n), 1024), 4, 2
+    if inner >= 512:
+        return 16, min(triton.next_power_of_2(n), 128), 4, 2
+    block_n = min(triton.next_power_of_2(n), 256)
+    warps = 8 if block_n >= 128 and dtype == torch.float32 else 4
+    return 8, block_n, warps, 2
+
+
+def _argmin_all(inp):
+    m = inp.numel()
+    block = triton.next_power_of_2(
+        max(256, min(4096, triton.next_power_of_2(int(math.isqrt(m)) + 1) * 4))
+    )
+    mid_size = triton.cdiv(m, block)
+    mid_key = torch.empty((mid_size,), dtype=torch.int32, device=inp.device)
+    mid_index = torch.empty((mid_size,), dtype=torch.int64, device=inp.device)
+    out = torch.empty([], dtype=torch.int64, device=inp.device)
+    num_warps = min(8, max(1, block // 128))
+    with torch_device_fn.device(inp.device):
+        _argmin_all_kernel_1[(mid_size, 1, 1)](
+            inp, mid_key, mid_index, m, BLOCK=block, num_warps=num_warps
+        )
+        block_mid = triton.next_power_of_2(min(mid_size, 4096))
+        _argmin_all_kernel_2[(1, 1, 1)](
+            mid_key,
+            mid_index,
+            out,
+            mid_size,
+            BLOCK_MID=block_mid,
+            num_warps=4,
+        )
+    return out
 
 
 def argmin(inp, dim=None, keepdim=False, *, dtype=None):
@@ -174,89 +216,52 @@ def argmin(inp, dim=None, keepdim=False, *, dtype=None):
     if dim is None:
         if not inp.is_contiguous():
             inp = contiguous(inp)
-        M = inp.numel()
-        if dtype is None:
-            dtype = inp.dtype
-        block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
-        block_size = builtins.min(block_size * 4, 4096, triton.next_power_of_2(M))
-        mid_size = triton.cdiv(M, block_size)
-        block_mid = triton.next_power_of_2(mid_size)
-
-        mid_value = torch.empty((mid_size,), dtype=dtype, device=inp.device)
-        mid_index = torch.empty((mid_size,), dtype=torch.int64, device=inp.device)
+        if inp.dtype == torch.int64:
+            return _generic_argmin(inp, dim=None, keepdim=keepdim, dtype=dtype)
+        out = _argmin_all(inp)
         if keepdim:
-            shape = list(inp.shape)
-            for i in range(0, inp.dim()):
-                shape[i] = 1
-            out = torch.empty(shape, dtype=torch.int64, device=inp.device)
-        else:
-            out = torch.empty([], dtype=torch.int64, device=inp.device)
-
-        num_warps_block = builtins.min(8, max(1, block_size // 128))
-        num_warps_mid = builtins.min(8, max(1, block_mid // 128))
-
-        with torch_device_fn.device(inp.device):
-            argmin_kernel_1[(mid_size, 1, 1)](
-                inp,
-                mid_value,
-                mid_index,
-                M,
-                block_size,
-                num_warps=num_warps_block,
-                num_stages=2,
-            )
-            argmin_kernel_2[(1, 1, 1)](
-                mid_value,
-                mid_index,
-                out,
-                mid_size,
-                block_mid,
-                num_warps=num_warps_mid,
-                num_stages=2,
-            )
+            out = out.view([1] * inp.dim())
         return out
 
-    dim = dim % inp.ndim
-
     shape = list(inp.shape)
-    dim, N, inner, outer = _flatten_dim(shape, dim)
-    M = outer * inner
-    out_index = torch.empty((M,), dtype=torch.int64, device=inp.device)
-    if M == 0:
-        out_shape = shape[:dim] + ([1] if keepdim else []) + shape[dim + 1 :]
-        return out_index.view(out_shape)
-
-    strides = inp.stride()
-    stride_outer = _collapsed_stride(shape[:dim], strides[:dim])
-    stride_inner = _collapsed_stride(shape[dim + 1 :], strides[dim + 1 :])
-    if stride_outer is None or stride_inner is None:
-        inp = contiguous(inp)
-        strides = inp.stride()
-        stride_inner = 1
-        stride_outer = N * inner
-    stride_reduce = strides[dim]
-    # Reuse the existing pruning boundaries across shape changes.
-    n_bucket = 128 if N <= 128 else (2048 if N <= 2048 else 4096)
-    m_bucket = 32 if M <= 32 else 128
-    grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
-    with torch_device_fn.device(inp.device):
-        argmin_kernel[grid](
-            inp,
-            out_index,
-            M,
-            N,
-            max(inner, 1),
-            stride_outer,
-            stride_inner,
-            stride_reduce,
-            m_bucket,
-            n_bucket,
-            stride_reduce == 1,
-        )
-
+    dim, n, inner, outer = _flatten_dim(shape, dim)
+    m = outer * inner
     out_shape = shape.copy()
     out_shape[dim] = 1
-    out_index = out_index.view(out_shape)
+    if m == 0:
+        out_index = torch.empty((0,), dtype=torch.int64, device=inp.device).view(
+            out_shape
+        )
+    else:
+        strides = inp.stride()
+        stride_outer = _collapsed_stride(shape[:dim], strides[:dim])
+        stride_inner = _collapsed_stride(shape[dim + 1 :], strides[dim + 1 :])
+        if stride_outer is None or stride_inner is None:
+            inp = contiguous(inp)
+            strides = inp.stride()
+            stride_inner = 1
+            stride_outer = n * inner
+        stride_reduce = strides[dim]
+        out_index = torch.empty((m,), dtype=torch.int64, device=inp.device)
+        block_m, block_n, num_warps, num_stages = _block_config(inp.dtype, n, inner, m)
+        grid = (triton.cdiv(m, block_m),)
+        with torch_device_fn.device(inp.device):
+            argmin_kernel[grid](
+                inp,
+                out_index,
+                m,
+                n,
+                max(inner, 1),
+                stride_outer,
+                stride_inner,
+                stride_reduce,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                INT64_KEYS=inp.dtype == torch.int64,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
+        out_index = out_index.view(out_shape)
     if not keepdim:
         out_index = torch.squeeze(out_index, dim)
     return out_index
