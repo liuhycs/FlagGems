@@ -21,6 +21,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.max import MaxFunction
 from flag_gems.ops.max import max as base_max
 from flag_gems.ops.max import max_dim as base_max_dim
 from flag_gems.runtime import torch_device_fn
@@ -31,6 +32,21 @@ from flag_gems.utils.limits import get_dtype_min
 logger = logging.getLogger(__name__)
 
 MaxOut = namedtuple("max", ["values", "indices"])
+
+
+@triton.jit
+def _maximum_with_nan(a, b):
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _reduce_max_with_nan(x):
+    if x.dtype.is_floating():
+        if x.dtype.primitive_bitwidth < 32:
+            x = x.to(tl.float32)
+        return tl.reduce(x, 0, _maximum_with_nan)
+    return tl.max(x, 0)
+
 
 MAX_REDUCTION_CONFIGS = [
     triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=1),
@@ -80,7 +96,7 @@ def max_kernel_1(
     mask = offset < M
     min_value = get_dtype_min(inp.type.element_ty)
     vals = tl.load(inp + offset, mask=mask, other=min_value, cache_modifier=".cg")
-    tl.store(mid + pid, tl.max(vals))
+    tl.store(mid + pid, _reduce_max_with_nan(vals))
 
 
 @libentry()
@@ -90,7 +106,7 @@ def max_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     mask = offset < mid_size
     min_value = get_dtype_min(mid.type.element_ty)
     vals = tl.load(mid + offset, mask=mask, other=min_value)
-    tl.store(out, tl.max(vals))
+    tl.store(out, _reduce_max_with_nan(vals))
 
 
 @libentry()
@@ -194,6 +210,8 @@ def max_kernel(
 
 def max(inp):
     logger.debug("GEMS_MTHREADS MAX")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return MaxFunction.apply(inp)
     if not inp.is_contiguous():
         inp = inp.contiguous()
     if inp.numel() == 0:
@@ -224,6 +242,8 @@ def max(inp):
 
 def max_dim(inp, dim=None, keepdim=False):
     logger.debug("GEMS_MTHREADS MAX_DIM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return base_max_dim(inp, dim=dim, keepdim=keepdim)
     assert dim is not None, "dim must be specified"
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     dim = dim % inp.ndim
