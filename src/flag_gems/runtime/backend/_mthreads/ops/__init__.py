@@ -147,6 +147,7 @@ from ._weight_norm import _weight_norm
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .add import add, add_
+from .addmv import addmv
 from .addmv_ import addmv_
 from .all import all, all_dim, all_dims
 from .amax import amax
@@ -506,6 +507,7 @@ __all__ = [
     "adaptive_max_pool3d_backward",
     "add",
     "add_",
+    "addmv",
     "addmv_",
     "all",
     "all_dim",
