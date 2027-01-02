@@ -149,6 +149,7 @@ def _can_use_musa_outer(inp, weight):
 
 
 def outer(inp, weight):
+    logger.debug("GEMS_MTHREADS OUTER")
     if _can_use_musa_outer(inp, weight):
         if torch.is_grad_enabled() and (inp.requires_grad or weight.requires_grad):
             return _OuterMUSA.apply(inp, weight)
