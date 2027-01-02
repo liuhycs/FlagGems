@@ -78,11 +78,19 @@ def _unary_backward_kernel(
     tl.store(O + i, result, i < N)
 
 
+# Iluvatar's fp16 codegen miscompiles the fp16 round-trip of `square` and
+# `denominator` inside unary_derivative when BLOCK >= 512 (the result matches
+# an fp32-only computation instead of the native fp16 one). BLOCK <= 256 is
+# correct on that backend.
+_ILUVATAR_BLOCK = runtime.device.vendor_name == "iluvatar"
+_GRAD_BLOCK = 256 if _ILUVATAR_BLOCK else 512
+
+
 def unary_backward(x, grad, op, alpha=1.0):
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if x.numel():
         with torch_device_fn.device(x.device):
-            _unary_backward_kernel[triton.cdiv(x.numel(), 512),](
+            _unary_backward_kernel[triton.cdiv(x.numel(), _GRAD_BLOCK),](
                 x,
                 grad,
                 out,
@@ -94,7 +102,7 @@ def unary_backward(x, grad, op, alpha=1.0):
                 grad.is_contiguous(),
                 op,
                 alpha,
-                512,
+                _GRAD_BLOCK,
             )
     return out
 
@@ -186,7 +194,8 @@ _ATAN_GRAD_LAUNCHERS = {}
 
 
 def _make_atan_gradient(shape, dtype, device, n, operation, alpha):
-    grid = (triton.cdiv(n, 512), 1, 1)
+    block = _GRAD_BLOCK
+    grid = (triton.cdiv(n, block), 1, 1)
     prefix = (device, dtype, n, operation, alpha)
     common = _ATAN_GRAD_LAUNCHERS.get((*prefix, True, True))
 
@@ -203,7 +212,7 @@ def _make_atan_gradient(shape, dtype, device, n, operation, alpha):
             xa, ga = x.data_ptr() % 16 == 0, grad.data_ptr() % 16 == 0
             aligned = xa and ga
             launch = common if aligned else _ATAN_GRAD_LAUNCHERS.get((*prefix, xa, ga))
-            args = (x, grad, out, n, (), (), (), True, True, operation, alpha, 512)
+            args = (x, grad, out, n, (), (), (), True, True, operation, alpha, block)
             if launch is None:
                 kernel = _unary_backward_kernel.fn[grid](*args)
                 launch = kernel[grid]
