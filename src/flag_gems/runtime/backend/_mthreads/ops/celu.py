@@ -141,6 +141,8 @@ def _launch_celu(A: torch.Tensor, out: torch.Tensor, alpha_value: float):
 
 def celu(A, alpha=1.0):
     logger.debug("GEMS_MTHREADS CELU")
+    if torch.is_grad_enabled() and isinstance(A, torch.Tensor) and A.requires_grad:
+        return default_celu(A, alpha=alpha)
     use_triton, alpha_value = _use_triton_kernel(A, alpha, is_inplace=False)
     if not use_triton:
         return default_celu(A, alpha=alpha)
@@ -151,6 +153,8 @@ def celu(A, alpha=1.0):
 
 def celu_(A, alpha=1.0):
     logger.debug("GEMS_MTHREADS CELU_")
+    if torch.is_grad_enabled() and isinstance(A, torch.Tensor) and A.requires_grad:
+        return default_celu_(A, alpha=alpha)
     use_triton, alpha_value = _use_triton_kernel(A, alpha, is_inplace=True)
     if not use_triton:
         return default_celu_(A, alpha=alpha)
