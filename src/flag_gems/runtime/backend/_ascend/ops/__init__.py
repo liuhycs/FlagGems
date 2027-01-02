@@ -535,6 +535,7 @@ from .ne_ import ne_
 from .ne_scalar import ne_scalar
 from .negative import negative
 from .negative_ import negative_
+from .nested_select_backward import nested_select_backward
 from .nested_sum_backward import _nested_sum_backward, nested_sum_backward
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
 from .new_full import new_full
@@ -1277,6 +1278,7 @@ __all__ = [
     "ne_scalar",
     "negative",
     "negative_",
+    "nested_select_backward",
     "nested_sum_backward",
     "nested_view_from_jagged_copy",
     "new_full",
