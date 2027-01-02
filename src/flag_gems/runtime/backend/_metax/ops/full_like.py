@@ -17,6 +17,7 @@ import struct
 
 import torch
 
+from flag_gems.ops.fill import _metax_fill_contiguous
 from flag_gems.ops.full import full_func, full_func_fp64, full_func_scalar
 
 from .full import check_dtype
@@ -61,4 +62,6 @@ def full_like(
         # losing fp64-only bits; pass the exact bit pattern instead.
         bits = struct.unpack("q", struct.pack("d", float(fill_value)))[0]
         return full_func_fp64(out, bits, out0=out)
+    if _metax_fill_contiguous(out, fill_value):
+        return out
     return full_func_scalar(out, fill_value, out0=out)
