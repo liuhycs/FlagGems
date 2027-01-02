@@ -1356,6 +1356,10 @@ def batch_norm_backward(
             input.numel()
             and input.dtype not in (torch.float16, torch.bfloat16)
             and contiguous_parameters
+            # The eval path accumulates chunk partials in float64. Backends
+            # that advertise no fp64 silently compute those partials as zero,
+            # so keep the generic stride-aware precision kernels there.
+            and runtime.device.support_fp64
         ):
             input_3d = make_3d_for_bn(input)
             output_grad_3d = make_3d_for_bn(grad_out)
