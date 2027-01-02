@@ -175,8 +175,168 @@ def nll_loss_backward_kernel(
     tl.store(inp_grad_ptr + tl.where(valid, dst, 0), inp_grad, mask=valid)
 
 
+@triton.jit(do_not_specialize=["ignore_index"])
+def _nll_loss_mean_sum_kernel(
+    inp_ptr,
+    tgt_ptr,
+    wgt_ptr,
+    out_ptr,
+    tw_ptr,
+    N,
+    C,
+    ignore_index,
+    HAS_WGT: tl.constexpr,
+    MEAN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Single-program 2D NLL forward for mean/sum reductions.
+
+    The generic kernel launches one program per 128 rows and reduces with
+    float32 atomics plus an acq_rel completion counter, and its host wrapper
+    allocates a 4-element zero buffer and casts it back to the input dtype.
+    For the row-reduction sizes used by nll_loss this is dominated by the
+    extra kernel launch, the atomic round-trip and (for fp16/bf16) the
+    generic FlagGems cast kernel.  A single program that accumulates the
+    selected log-probabilities and weights in registers produces both the
+    loss and total_weight in one launch with no intermediate buffers.
+    """
+    offs = tl.arange(0, BLOCK)
+    acc = tl.zeros((BLOCK,), tl.float32)
+    accw = tl.zeros((BLOCK,), tl.float32)
+    for start in range(0, N, BLOCK):
+        j = start + offs
+        m = j < N
+        t = tl.load(tgt_ptr + j, mask=m, other=0).to(tl.int64)
+        valid = m & (t != ignore_index)
+        ts = tl.where(valid, t, 0)
+        if HAS_WGT:
+            w = tl.load(wgt_ptr + ts, mask=valid, other=0.0).to(tl.float32)
+        else:
+            w = valid.to(tl.float32)
+        x = tl.load(inp_ptr + j.to(tl.int64) * C + ts, mask=valid, other=0.0).to(
+            tl.float32
+        )
+        acc += -x * w
+        accw += w
+    total = tl.sum(acc, 0)
+    total_w = tl.sum(accw, 0)
+    if MEAN:
+        result = total / total_w
+    else:
+        result = total
+    tl.store(out_ptr, result.to(out_ptr.dtype.element_ty))
+    tl.store(tw_ptr, total_w.to(tw_ptr.dtype.element_ty))
+
+
+@triton.jit(do_not_specialize=["ignore_index"])
+def _nll_loss_none_kernel(
+    inp_ptr,
+    tgt_ptr,
+    wgt_ptr,
+    out_ptr,
+    tw_ptr,
+    N,
+    C,
+    ignore_index,
+    HAS_WGT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    j = pid * BLOCK + tl.arange(0, BLOCK)
+    m = j < N
+    t = tl.load(tgt_ptr + j, mask=m, other=0).to(tl.int64)
+    valid = m & (t != ignore_index)
+    ts = tl.where(valid, t, 0)
+    if HAS_WGT:
+        w = tl.load(wgt_ptr + ts, mask=valid, other=0.0).to(tl.float32)
+    else:
+        w = valid.to(tl.float32)
+    x = tl.load(inp_ptr + j.to(tl.int64) * C + ts, mask=valid, other=0.0).to(tl.float32)
+    tl.store(out_ptr + j, (-x * w).to(out_ptr.dtype.element_ty), mask=m)
+    if pid == 0:
+        tl.store(tw_ptr, 0.0)
+
+
+def _fast_nll_loss_forward_raw(inp, target, weight, reduction, ignore_index):
+    """Fast 2D nll_loss_forward; falls back to the generic kernel otherwise."""
+    if (
+        inp.device.type != "musa"
+        or inp.ndim not in (1, 2)
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or target.dtype not in (torch.int64, torch.uint8)
+        or not inp.is_contiguous()
+        or not target.is_contiguous()
+        or inp.numel() >= 2**31
+        or inp.shape[-1] <= 0
+        or (
+            weight is not None
+            and (
+                weight.dtype != inp.dtype
+                or weight.dim() != 1
+                or not weight.is_contiguous()
+                or weight.numel() != inp.shape[-1]
+            )
+        )
+    ):
+        return None
+    n = 1 if inp.ndim == 1 else inp.shape[0]
+    c = inp.shape[-1]
+    if target.numel() != n:
+        return None
+    has_wgt = weight is not None
+    w = weight if has_wgt else inp
+    device = inp.device
+    if reduction == 0:
+        out = torch.empty(target.shape, dtype=inp.dtype, device=device)
+        tw = torch.empty((), dtype=inp.dtype, device=device)
+        block = 256
+        grid = (max(1, triton.cdiv(n, block)),)
+        with torch_device_fn.device(device):
+            _nll_loss_none_kernel[grid](
+                inp,
+                target,
+                w,
+                out,
+                tw,
+                n,
+                c,
+                ignore_index,
+                HAS_WGT=has_wgt,
+                BLOCK=block,
+                num_warps=4,
+            )
+        return out, tw
+    out = torch.empty((), dtype=inp.dtype, device=device)
+    tw = torch.empty((), dtype=inp.dtype, device=device)
+    block = 64
+    while block < 4096 and block < n:
+        block *= 2
+    if n < 64:
+        block = 64
+    num_warps = 2 if block < 256 else 8
+    with torch_device_fn.device(device):
+        _nll_loss_mean_sum_kernel[(1,)](
+            inp,
+            target,
+            w,
+            out,
+            tw,
+            n,
+            c,
+            ignore_index,
+            HAS_WGT=has_wgt,
+            MEAN=reduction == 1,
+            BLOCK=block,
+            num_warps=num_warps,
+        )
+    return out, tw
+
+
 def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     if self.ndim != 2 or not self.requires_grad or not torch.is_grad_enabled():
+        fast = _fast_nll_loss_forward_raw(self, target, weight, reduction, ignore_index)
+        if fast is not None:
+            return fast
         return _default_forward(self, target, weight, reduction, ignore_index)
     return NllLossForwardFunction.apply(self, target, weight, reduction, ignore_index)
 
