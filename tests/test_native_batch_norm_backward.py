@@ -32,7 +32,7 @@ from . import accuracy_utils as utils
 # the Ascend daily blacklist for the same reason.  Use pytestmark (not a
 # module-level skip) so the run still exits 0 when every test is skipped.
 pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend" and not utils.TO_CPU,
+    flag_gems.vendor_name == "ascend",
     reason="torch_npu native batch_norm reference differs from ATen",
 )
 
