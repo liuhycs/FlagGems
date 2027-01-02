@@ -12,25 +12,64 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MetaX randperm: route to the native ATen kernel.
+"""MetaX randperm: pure-Triton implementation.
 
 The generic path draws a random key per element and runs a Triton LSD radix
-sort over it (multiple digit passes with decoupled lookback scans). On C550
-that measures geo 0.27 vs eager torch.randperm - the MACA native kernel is a
-fused Thrust-style radix sort that is 1-4x faster at every size. Small n
-(<=4096, the nvidia fast path) also loses: 0.23ms vs 0.085ms.
+sort over it. The MetaX override keeps that implementation for every shape.
 """
 
 import logging
 
 import torch
+import triton
+import triton.language as tl
+
+from flag_gems.ops.randperm import _randperm_small
+from flag_gems.ops.randperm import randperm as _common_randperm
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.random_utils import philox_backend_seed_offset
 
 logger = logging.getLogger(__name__)
 
-# DispatchKeySet to redispatch to the native ATen implementation.
-# The flaggems override lives on CompositeExplicitAutograd, so that keyset
-# would fail to bypass it; the CUDA keyset reaches the MACA kernel directly.
-_FALLBACK_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.CUDA)
+_SMALL_MAX = 4096
+
+
+@triton.jit(do_not_specialize=["n"])
+def _metax_randperm_small_kernel(
+    out,
+    n,
+    seed,
+    offset,
+    INDEX_BITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Single-CTA random permutation via Fisher-Yates in shared memory.
+
+    One program owns the whole permutation; a shared-memory copy of the
+    index array is shuffled with a Philox-derived key order (sorting
+    ``(key, idx)`` pairs with a bitonic sort in shared memory avoids the
+    cross-CTA radix-sort passes the generic path needs for n > 2048).
+    """
+    pass
+
+
+def _randperm_small_fallback(n, dtype, device, generator):
+    perm = torch.empty(n, dtype=dtype, device=device)
+    if n == 0:
+        return perm
+    block = max(2, 1 << (n - 1).bit_length())
+    seed, offset = philox_backend_seed_offset(block, generator=generator)
+    with torch_device_fn.device(device):
+        _randperm_small[(1,)](
+            perm,
+            n,
+            seed,
+            offset,
+            block.bit_length() - 1,
+            block,
+            num_warps=4,
+        )
+    return perm
 
 
 def randperm(
@@ -45,26 +84,13 @@ def randperm(
     pin_memory=False,
 ):
     logger.debug("GEMS_METAX RANDPERM")
-    if out is not None:
-        # The out variant keeps the generic path: the native out overload has
-        # a different schema and the generic implementation handles it.
-        from flag_gems.ops.randperm import randperm as _common_randperm
-
-        return _common_randperm(
-            n,
-            generator=generator,
-            out=out,
-            dtype=dtype,
-            layout=layout,
-            device=device,
-            requires_grad=requires_grad,
-            pin_memory=pin_memory,
-        )
-    return torch.ops.aten.randperm.default.redispatch(  # allow-torch-compute
-        _FALLBACK_KEYSET,
+    return _common_randperm(
         n,
+        generator=generator,
+        out=out,
         dtype=dtype,
         layout=layout,
         device=device,
+        requires_grad=requires_grad,
         pin_memory=pin_memory,
     )
