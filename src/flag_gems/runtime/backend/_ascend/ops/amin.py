@@ -37,6 +37,9 @@ _TORCH_TO_TL = {
 def _identity_for(dtype):
     if dtype.is_floating_point:
         return float("inf")
+    if dtype is torch.bool:
+        # ``torch.iinfo`` has no entry for bool; its maximum (True) is 1.
+        return 1
     return int(torch.iinfo(dtype).max)
 
 
@@ -556,4 +559,12 @@ class AminFunction(torch.autograd.Function):
 
 def amin(inp, dim=None, keepdim=False):
     logger.debug("GEMS_ASCEND AMIN")
+    if inp.dtype is torch.bool:
+        # Ascend's BiShengIR rejects the bool (int1) reduction kernels, so
+        # reduce the 8-bit storage as uint8 and cast the 0/1 result back. The
+        # minimum over {0, 1} is identical under both dtypes, and the view is
+        # a no-copy alias of the caller's tensor.
+        return _amin_impl(inp.view(torch.uint8), dim=dim, keepdim=keepdim).view(
+            torch.bool
+        )
     return AminFunction.apply(inp, dim, keepdim)
