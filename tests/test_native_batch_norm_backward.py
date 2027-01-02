@@ -29,12 +29,12 @@ from . import accuracy_utils as utils
 # torch_npu's native_batch_norm stores the biased variance in the save_invstd
 # slot and its native backward compensates with rsqrt; the device reference
 # therefore disagrees with ATen/FlagGems semantics.  This file is already on
-# the Ascend daily blacklist for the same reason.
-if flag_gems.vendor_name == "ascend" and not utils.TO_CPU:
-    pytest.skip(
-        "torch_npu native batch_norm reference differs from ATen",
-        allow_module_level=True,
-    )
+# the Ascend daily blacklist for the same reason.  Use pytestmark (not a
+# module-level skip) so the run still exits 0 when every test is skipped.
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend" and not utils.TO_CPU,
+    reason="torch_npu native batch_norm reference differs from ATen",
+)
 
 
 @dataclass

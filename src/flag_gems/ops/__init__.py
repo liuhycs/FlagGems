@@ -633,7 +633,11 @@ from flag_gems.ops.avg_pool3d import avg_pool3d, avg_pool3d_backward
 from flag_gems.ops.baddbmm import baddbmm, baddbmm_out
 from flag_gems.ops.baddbmm_ import baddbmm_
 from flag_gems.ops.bartlett_window import bartlett_window
-from flag_gems.ops.batch_norm import batch_norm, batch_norm_backward
+from flag_gems.ops.batch_norm import (
+    batch_norm,
+    batch_norm_backward,
+    native_batch_norm_backward,
+)
 from flag_gems.ops.batch_norm_backward_elemt import batch_norm_backward_elemt
 from flag_gems.ops.batch_norm_backward_reduce import batch_norm_backward_reduce
 from flag_gems.ops.batch_norm_elemt import batch_norm_elemt
@@ -3486,6 +3490,7 @@ __all__ = [
     "nansum_out",
     "narrow_copy",
     "native_batch_norm",
+    "native_batch_norm_backward",
     "native_batch_norm_legit_backward",
     "native_batch_norm_legit_no_training_backward",
     "native_channel_shuffle",
