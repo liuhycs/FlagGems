@@ -518,7 +518,7 @@ def _prepare_pass1_kernel(
 def _prepare_pass2_kernel(
     num_n_blocks_per_seq_ptr,
     num_splits_dynamic_ptr,
-    total_blocks,
+    total_blocks_ptr,
     num_batch,
     num_head,
     num_sm,
@@ -530,6 +530,9 @@ def _prepare_pass2_kernel(
     b_offsets = b_start + tl.arange(0, BLOCK_SIZE_B)
     b_mask = b_offsets < num_batch
 
+    # Read the total block count from device memory so the host does not have
+    # to synchronise on pass 1's result before launching this kernel.
+    total_blocks = tl.load(total_blocks_ptr)
     blocks_per_sm_float = tl.ceil(total_blocks * 1.1 * num_head / num_sm)
     blocks_per_sm = blocks_per_sm_float.to(tl.int32)
 
@@ -733,8 +736,6 @@ def get_scheduler_metadata(
     BLOCK_SIZE_B = 128
     grid = (triton.cdiv(batch_size, BLOCK_SIZE_B),)
 
-    total_blocks_val = total_blocks.item()
-
     # dynamic split depends ONLY on batch_size, regardless of num_splits_static
     use_dynamic_split = batch_size <= 992
 
@@ -857,13 +858,11 @@ def get_scheduler_metadata(
         HAS_CU_SEQLENS_K_NEW=cu_seqlens_k_new is not None,
     )
 
-    total_blocks_val = total_blocks.item()
-
     if use_dynamic_split:
         _prepare_pass2_kernel[grid](
             num_n_blocks,
             num_splits_dynamic,
-            total_blocks=total_blocks_val,
+            total_blocks,
             num_batch=batch_size,
             num_head=num_head_k,
             num_sm=num_sm,
@@ -896,16 +895,22 @@ def get_scheduler_metadata(
     alloc_size = int(scheduler_needs_semaphore) + int(use_dynamic_split) * batch_size
 
     if alloc_size > 0:
-        scheduler_metadata = torch.empty(alloc_size, dtype=torch.int32, device=device)
-        offset = 0
+        # Use a device-side zero-fill for the semaphore slot rather than a
+        # host scalar store (`scheduler_metadata[0] = 0`), which blocks on any
+        # pending kernel (the pass1/pass2 launches) before the host copy runs.
         if scheduler_needs_semaphore:
-            scheduler_metadata[offset] = 0
-            offset += 1
+            scheduler_metadata = torch.zeros(
+                alloc_size, dtype=torch.int32, device=device
+            )
+            offset = 1
+        else:
+            scheduler_metadata = torch.empty(
+                alloc_size, dtype=torch.int32, device=device
+            )
+            offset = 0
 
         if use_dynamic_split:
             scheduler_metadata[offset:] = num_splits_dynamic
-        elif scheduler_needs_semaphore and not use_dynamic_split:
-            pass
         return scheduler_metadata
     else:
         return torch.empty((0,), dtype=torch.int32, device=device)
