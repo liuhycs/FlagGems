@@ -39,6 +39,7 @@ from ._prelu_kernel_backward import _prelu_kernel_backward as prelu_kernel_backw
 from ._safe_softmax import _safe_softmax
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
 from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
+from ._upsample_nearest_exact3d import _upsample_nearest_exact3d  # noqa: F401
 from ._upsample_nearest_exact3d_backward import _upsample_nearest_exact3d_backward
 from .absolute import absolute
 from .absolute_ import absolute_
@@ -769,6 +770,7 @@ __all__ = [
     "_unique2",
     "_upsample_bicubic2d_aa",
     "_upsample_bicubic2d_aa_backward",
+    "_upsample_nearest_exact3d",
     "_upsample_nearest_exact3d_backward",
     "absolute",
     "absolute_",
