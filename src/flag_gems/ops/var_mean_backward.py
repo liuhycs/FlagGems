@@ -222,6 +222,7 @@ _ROW_FIXED_TILE = runtime.device.vendor_name in (
     "metax",
     "kunlunxin",
     "enflame",
+    "iluvatar",
 )
 if not _ROW_FIXED_TILE:
     _vm_bwd_row_kernel = triton.autotune(configs=_ROW_CONFIGS, key=["N"])(
