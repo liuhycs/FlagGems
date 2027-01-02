@@ -230,7 +230,11 @@ def sgn_backward(
         raise RuntimeError("input, grad_output, and result must have the same shape")
     if not x.is_complex():
         return torch.zeros(x.shape, dtype=x.dtype, device=x.device)
-    if x.dtype not in (torch.complex32, torch.complex64):
+    if x.dtype != torch.complex64:
+        # complex32 must recompute the unit vector in fp32: squaring the
+        # rounded complex-half result leaves a cancellation residual scaled by
+        # 1 / abs(x). The generic kernel also unwraps complex components with
+        # view_as_real, since NPU Copy rejects strided complex-half sources.
         from flag_gems.ops.sgn import sgn_backward as _generic_sgn_backward
 
         return _generic_sgn_backward(x, grad_output, result)
