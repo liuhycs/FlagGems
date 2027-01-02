@@ -649,6 +649,7 @@ from .special_logit import special_logit
 from .special_logit_out import special_logit_out
 from .special_round_out import special_round_out
 from .special_softmax import special_softmax
+from .special_xlog1py import special_xlog1py
 from .special_xlogy import special_xlogy
 from .special_xlogy_ import special_xlogy_
 from .square_ import square_
@@ -1411,6 +1412,7 @@ __all__ = [
     "special_logit_out",
     "special_round_out",
     "special_softmax",
+    "special_xlog1py",
     "special_xlogy",
     "special_xlogy_",
     "square_",
