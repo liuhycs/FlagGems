@@ -328,6 +328,73 @@ def _parse_pool_params(kernel_size, stride, padding, dilation):
     )
 
 
+@libentry()
+@triton.jit
+def max_pool2d_flat_kernel(
+    input_ptr,
+    output_ptr,
+    indices_ptr,
+    N_OUT,
+    out_h,
+    out_w,
+    in_c,
+    in_h,
+    in_w,
+    in_stride_nc,
+    in_stride_h,
+    in_stride_w,
+    out_stride_nc,
+    kernel_h: tl.constexpr,
+    kernel_w: tl.constexpr,
+    stride_h: tl.constexpr,
+    stride_w: tl.constexpr,
+    padding_h: tl.constexpr,
+    padding_w: tl.constexpr,
+    dilation_h: tl.constexpr,
+    dilation_w: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Flat output traversal for max_pool2d_with_indices.
+
+    The generic kernel maps one program per (n, c) plane and tiles the
+    spatial output, which leaves CTA resources idle for small spatial sizes
+    (e.g. 7x7 ResNet stages). Flattening (n, c, out_h, out_w) across the grid
+    keeps every program full for any spatial extent.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < N_OUT
+    plane = out_h * out_w
+    nc = offs // plane
+    rem = offs - nc * plane
+    oh = rem // out_w
+    ow = rem - oh * out_w
+    dtype = input_ptr.type.element_ty
+    min_val = get_dtype_min(dtype)
+    max_val = tl.full((BLOCK,), min_val, dtype=dtype)
+    max_idx = tl.full((BLOCK,), -1, dtype=tl.int64)
+    base = nc * in_stride_nc
+    for kh in tl.static_range(0, kernel_h):
+        for kw in tl.static_range(0, kernel_w):
+            h_in = oh * stride_h - padding_h + kh * dilation_h
+            w_in = ow * stride_w - padding_w + kw * dilation_w
+            in_mask = mask & (h_in >= 0) & (h_in < in_h) & (w_in >= 0) & (w_in < in_w)
+            cur = tl.load(
+                input_ptr + base + h_in * in_stride_h + w_in * in_stride_w,
+                in_mask,
+                other=min_val,
+            )
+            cur_idx = h_in * in_w + w_in
+            # ATen keeps the first equal maximum (including min_val) and the
+            # last NaN.
+            is_new = ((cur > max_val) | (cur != cur) | (max_idx < 0)) & in_mask
+            max_val = tl.where(is_new, cur, max_val)
+            max_idx = tl.where(is_new, cur_idx, max_idx)
+    out_nc = nc * out_stride_nc + rem
+    tl.store(output_ptr + out_nc, max_val, mask)
+    tl.store(indices_ptr + out_nc, max_idx, mask)
+
+
 def max_pool2d_with_indices(
     input: torch.Tensor,
     kernel_size,
@@ -367,6 +434,43 @@ def max_pool2d_with_indices(
     )
 
     if output.numel() == 0:
+        return output, indices
+
+    n_out = in_n * in_c * out_h * out_w
+    if input.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        # Flat traversal keeps CTAs saturated for small spatial extents; the
+        # tiled kernel above is bound by its 2-D block shape there.
+        if n_out <= 16384:
+            block, num_warps = 256, 4
+        elif n_out >= 1 << 22:
+            block, num_warps = 1024, 8
+        else:
+            block, num_warps = 256, 4
+        max_pool2d_flat_kernel[(triton.cdiv(n_out, block),)](
+            input,
+            output,
+            indices,
+            n_out,
+            out_h,
+            out_w,
+            in_c,
+            in_h,
+            in_w,
+            input.stride(1),
+            input.stride(2),
+            input.stride(3),
+            out_h * out_w,
+            kernel_h,
+            kernel_w,
+            stride_h,
+            stride_w,
+            padding_h,
+            padding_w,
+            dilation_h,
+            dilation_w,
+            BLOCK=block,
+            num_warps=num_warps,
+        )
         return output, indices
 
     grid = lambda meta: (
