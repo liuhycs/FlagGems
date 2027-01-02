@@ -167,6 +167,7 @@ from .avg_pool2d import avg_pool2d_backward
 from .batch_norm import batch_norm, batch_norm_backward
 from .bf16_sort import sort_stable
 from .bucketize import bucketize
+from .cat import cat
 from .celu import celu
 from .channel_shuffle import channel_shuffle
 from .cholesky_inverse import cholesky_inverse
@@ -531,6 +532,7 @@ __all__ = [
     "batch_norm",
     "batch_norm_backward",
     "bucketize",
+    "cat",
     "celu",
     "channel_shuffle",
     "cholesky_inverse",

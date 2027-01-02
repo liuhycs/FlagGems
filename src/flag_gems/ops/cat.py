@@ -35,6 +35,30 @@ def strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
     return offset
 
 
+_FALLBACK_KEYSET = torch._C.DispatchKeySet(
+    torch._C.DispatchKey.CompositeExplicitAutograd
+)
+# Resolved once: the generic copy_/copy op does not add value for a contiguous
+# dtype cast (and under flag_gems dispatch it would pay the Python override).
+_ATEN_COPY_ = torch.ops.aten.copy_.default
+_ATEN_COPY_REDISPATCH = (
+    getattr(getattr(_ATEN_COPY_, "_handle", None), "redispatch_boxed", None)
+    or _ATEN_COPY_.redispatch
+)
+
+
+def _cast_tensor(src, dtype):
+    """Return a new tensor of ``dtype`` holding ``src``.
+
+    Uses the ATen copy kernel directly so a cast does not route through the
+    generic pointwise copy wrapper (much faster for small tensors).
+    """
+    out = torch.empty_like(src, dtype=dtype)
+    if src.numel():
+        _ATEN_COPY_REDISPATCH(_FALLBACK_KEYSET, out, src, False)
+    return out
+
+
 @triton.jit
 def _copy_kernel(
     X,
@@ -55,9 +79,10 @@ def _copy_kernel(
 
 
 def copy_tensor(x, dtype=None):
-    out = torch.empty(
-        x.shape, dtype=x.dtype if dtype is None else dtype, device=x.device
-    )
+    dtype = x.dtype if dtype is None else dtype
+    if x.is_contiguous() and x.dtype != dtype:
+        return _cast_tensor(x, dtype)
+    out = torch.empty(x.shape, dtype=dtype, device=x.device)
     if x.numel():
         with torch_device_fn.device(x.device):
             _copy_kernel[triton.cdiv(x.numel(), 512),](
@@ -472,21 +497,35 @@ class CatFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, dim, *tensors):
         output = _cat_forward(tensors, dim)
-        ctx.dim = dim % output.ndim
+        ndim = output.ndim
+        dim = dim % ndim
+        ctx.dim = dim
         ctx.shapes = [x.shape for x in tensors]
         ctx.dtypes = [x.dtype for x in tensors]
         ctx.two_split = None
+        # Precompute the gradient split so the backward pass does no shape
+        # bookkeeping in the common eager case.
+        plan = []
+        start = 0
+        for shape, dtype in zip(ctx.shapes, ctx.dtypes):
+            if len(shape) == 1 and shape[0] == 0:
+                plan.append((start, shape, dtype, True))
+            else:
+                size = shape[dim]
+                plan.append((start, size, dtype, False))
+                start += size
+        ctx.plan = plan
         if (
             len(tensors) == 2
             and tensors[0].dtype == tensors[1].dtype == output.dtype
             and (tensors[0].ndim == tensors[1].ndim)
-            and (tensors[0].shape[ctx.dim] > 0)
-            and (tensors[1].shape[ctx.dim] > 0)
+            and (tensors[0].shape[dim] > 0)
+            and (tensors[1].shape[dim] > 0)
         ):
             ctx.two_split = (
-                ctx.dim,
-                tensors[0].shape[ctx.dim],
-                tensors[1].shape[ctx.dim],
+                dim,
+                tensors[0].shape[dim],
+                tensors[1].shape[dim],
             )
             ctx.two_dtype = output.dtype
         return output
@@ -501,29 +540,52 @@ class CatFunction(torch.autograd.Function):
                 grad.narrow(dim, 0, size0) if needs[1] else None,
                 grad.narrow(dim, size0, size1) if needs[2] else None,
             )
+        if not torch.is_grad_enabled():
+            return CatFunction._backward_eager(ctx, grad)
         return CatFunction._backward_once(ctx, grad)
+
+    @staticmethod
+    def _backward_eager(ctx, grad):
+        # Hot path for ordinary (non higher-order) backward, where grad mode is
+        # already disabled: same checks as _backward_once without the extra
+        # autograd-function wrapper.
+        dim = ctx.dim
+        outputs = [None]
+        narrow = grad.narrow
+        for (start, size, dtype, is_empty), needed in zip(
+            ctx.plan, ctx.needs_input_grad[1:]
+        ):
+            if not needed:
+                outputs.append(None)
+                continue
+            if is_empty:
+                outputs.append(torch.empty(size, dtype=dtype, device=grad.device))
+            else:
+                result = narrow(dim, start, size)
+                if result.dtype != dtype:
+                    result = _cast_tensor(result, dtype)
+                outputs.append(result)
+        return tuple(outputs)
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def _backward_once(ctx, grad):
+        dim = ctx.dim
         outputs = []
-        start = 0
-        for shape, dtype, needed in zip(
-            ctx.shapes, ctx.dtypes, ctx.needs_input_grad[1:]
+        narrow = grad.narrow
+        for (start, size, dtype, is_empty), needed in zip(
+            ctx.plan, ctx.needs_input_grad[1:]
         ):
-            if len(shape) == 1 and shape[0] == 0:
-                result = (
-                    torch.empty(shape, dtype=dtype, device=grad.device)
-                    if needed
-                    else None
-                )
+            if not needed:
+                outputs.append(None)
+                continue
+            if is_empty:
+                outputs.append(torch.empty(size, dtype=dtype, device=grad.device))
             else:
-                size = shape[ctx.dim]
-                result = grad.narrow(ctx.dim, start, size) if needed else None
-                start += size
-                if result is not None and result.dtype != dtype:
-                    result = copy_tensor(result, dtype)
-            outputs.append(result)
+                result = narrow(dim, start, size)
+                if result.dtype != dtype:
+                    result = _cast_tensor(result, dtype)
+                outputs.append(result)
         return (None, *outputs)
 
 
