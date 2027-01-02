@@ -153,6 +153,9 @@ def index_select(inp, dim, index):
 
     if index.ndim == 0:
         index = index.unsqueeze(0)
+    # The kernels below address the index with unit stride.
+    if not index.is_contiguous():
+        index = index.contiguous()
 
     dim = dim % inp.ndim
     index_len = index.numel()
