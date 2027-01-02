@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.softplus import softplus_backward as _generic_softplus_backward
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import CodeGenConfig, get_codegen_config
 
@@ -108,16 +109,22 @@ def _softplus_backward_generic(grad_output, x, beta, threshold):
     x_fp = x.to(tl.float32)
     z = x_fp * beta
     dydx = tl.where(z > threshold, 1.0, tl.sigmoid(z))
-    dx = (grad_output * dydx).to(x.dtype)
+    dx = grad_output * dydx
     return dx
 
 
 def softplus_backward(grad_output, self, beta=1.0, threshold=20.0):
     logger.debug("GEMS_ILUVATAR SOFTPLUS_BACKWARD")
+    if not torch.promote_types(grad_output.dtype, self.dtype).is_floating_point:
+        # ATen rejects an all-integral operand pair: softplus_backward is not
+        # implemented for integer dtypes.
+        return _generic_softplus_backward(grad_output, self, beta, threshold)
     if (
         self.is_contiguous()
         and grad_output.is_contiguous()
         and self.dtype in (torch.float16, torch.bfloat16)
+        and grad_output.dtype == self.dtype
+        and grad_output.shape == self.shape
     ):
         grad_input = _softplus_backward_fast(grad_output, self, beta, threshold)
     else:

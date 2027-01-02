@@ -323,8 +323,10 @@ def test_backward_input_device_guard():
 )
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, layout):
-    if destination == torch.float64 and not utils.fp64_is_supported:
-        pytest.skip("The backend does not support FP64 destinations")
+    if not utils.fp64_is_supported and (
+        torch.float64 in (grad_dtype, saved_dtype, destination)
+    ):
+        pytest.skip("The backend does not support FP64 operands or destinations")
     if flag_gems.vendor_name == "enflame" and (
         grad_dtype != saved_dtype
         or torch.float64 in (grad_dtype, saved_dtype)
