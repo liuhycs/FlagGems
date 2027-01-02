@@ -27,13 +27,35 @@ from flag_gems.utils.random_utils import philox_backend_seed_offset
 from flag_gems.utils.shape_utils import broadcast_shapes, volume
 
 
+def _zero_plan_block(count):
+    """Pick the vector width for a zero-fill launch.
+
+    The 256-element block is launch-bound for tiny tensors and too narrow to
+    saturate the device for large ones (a 4096x4096 fp16 tile needs twice the
+    time of a 1024-wide block on MUSA). Widen with the element count so the
+    small shapes keep a cheap grid and the large shapes stream at full width.
+    """
+    if count <= 1024:
+        return 128
+    if count <= 65536:
+        return 512
+    return 1024
+
+
 def make_zero_plan(*inputs):
     specs = tuple((tuple(x.shape), x.dtype, x.device, x.numel()) for x in inputs)
     fills = tuple(
         PreparedLaunch(
             _copy_kernel,
-            triton.cdiv(count, 256),
-            (count, shape, contiguous_strides(shape), True, True, 256),
+            triton.cdiv(count, _zero_plan_block(count)),
+            (
+                count,
+                shape,
+                contiguous_strides(shape),
+                True,
+                True,
+                _zero_plan_block(count),
+            ),
         )
         for shape, _, _, count in specs
     )
