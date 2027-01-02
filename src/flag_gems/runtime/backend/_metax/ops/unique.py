@@ -368,7 +368,6 @@ def quick_compact_kernel(
         tl.store(idx_ptr, 0)
 
 
-@triton.jit
 def _unique2(
     in0: torch.Tensor,
     sorted: bool = True,

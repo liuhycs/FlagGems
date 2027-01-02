@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.ops.all import reduce_all
 from flag_gems.ops.any import reduce_any
+from flag_gems.ops.sort import sort_stable
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -225,7 +226,7 @@ def isin_by_search(
             in1, sorted=True, return_inverse=False, return_counts=False
         )
     else:
-        in1_ravel, _ = torch.sort(in1.ravel())
+        in1_ravel, _ = sort_stable(in1.ravel(), stable=True, dim=-1)
     # launch kernel func
     M = in0_ravel.numel()
     N = in1_ravel.numel()
@@ -262,6 +263,48 @@ def isin_by_search(
     return out.view_as(in0)
 
 
+@triton.jit
+def _isin_bitmap_insert_kernel(bits, vals, N, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < N
+    v = tl.load(vals + offs, m, 0).to(tl.int32) + 32768
+    tl.atomic_or(bits + (v >> 5), 1 << (v & 31), mask=m)
+
+
+@triton.jit
+def _isin_bitmap_lookup_kernel(
+    bits, vals, out, N, BLOCK: tl.constexpr, INVERT: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < N
+    v = tl.load(vals + offs, m, 0).to(tl.int32) + 32768
+    w = tl.load(bits + (v >> 5), m, 0)
+    hit = ((w >> (v & 31)) & 1) != 0
+    tl.store(out + offs, (~hit) if INVERT else hit, m)
+
+
+def _isin_bitmap(in0, in1, invert):
+    bits = torch.zeros(2048, dtype=torch.int32, device=in0.device)
+    in1_ravel = in1.contiguous().ravel()
+    out = torch.empty(in0.numel(), dtype=torch.bool, device=in0.device)
+    with torch_device_fn.device(in0.device):
+        _isin_bitmap_insert_kernel[(triton.cdiv(in1_ravel.numel(), 1024),)](
+            bits, in1_ravel, in1_ravel.numel(), BLOCK=1024, num_warps=4
+        )
+        _isin_bitmap_lookup_kernel[(triton.cdiv(in0.numel(), 1024),)](
+            bits,
+            in0.contiguous().ravel(),
+            out,
+            in0.numel(),
+            BLOCK=1024,
+            INVERT=invert,
+            num_warps=4,
+        )
+    return out.view_as(in0)
+
+
 def isin(
     in0,
     in1,
@@ -278,6 +321,8 @@ def isin(
         in1 = torch.tensor(in1, device=in0.device)
     if in0.numel() == 0 or in1.numel() == 0:
         return torch.zeros_like(in0, dtype=torch.bool)
+    elif in0.dtype == torch.int16 and in1.dtype == torch.int16:
+        return _isin_bitmap(in0, in1, invert)
     elif in0.numel() <= 12288 and in1.numel() <= 12288:  # 1024 * 12
         return isin_by_comparation(in0, in1, invert)
     elif assume_unique or in1.numel() <= 4194304:  # 1024 * 4096
