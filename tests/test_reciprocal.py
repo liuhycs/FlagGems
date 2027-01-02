@@ -176,12 +176,10 @@ def test_reciprocal_backward_single_kernel():
 @pytest.mark.floor_divide
 @pytest.mark.reciprocal
 def test_fp64_division_keeps_input_precision():
-    if flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
-    if flag_gems.vendor_name == "enflame":
+    if not utils.fp64_is_supported:
         pytest.skip(
-            "enflame GCU400 does not support FP64 arithmetic (fp64_enabled=False); "
-            "FP64 kernels fail to compile and FP32 storage cannot meet the 1e-15 tolerance"
+            "the backend does not support FP64 arithmetic (fp64_enabled=False); "
+            "FP32 storage cannot meet the 1e-15 tolerance"
         )
     ref = torch.tensor([16777217.0, 16777219.0], dtype=torch.float64)
     inp = ref.to(flag_gems.device)
@@ -204,12 +202,10 @@ def test_fp64_division_keeps_input_precision():
 @pytest.mark.clamp
 @pytest.mark.clamp_max
 def test_fp64_pointwise_backward_and_strided_upstream_gradient():
-    if flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
-    if flag_gems.vendor_name == "enflame":
+    if not utils.fp64_is_supported:
         pytest.skip(
-            "enflame GCU400 does not support FP64 arithmetic (fp64_enabled=False); "
-            "FP64 kernels fail to compile and FP32 storage cannot meet the 1e-15 tolerance"
+            "the backend does not support FP64 arithmetic (fp64_enabled=False); "
+            "FP32 storage cannot meet the 1e-15 tolerance"
         )
     ref = torch.tensor(
         [[1.0, 1.00000000000005, 1.0000000000002], [2.0, 3.0, 4.0]],

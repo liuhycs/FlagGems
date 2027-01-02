@@ -31,7 +31,7 @@ pytestmark = [
     pytest.mark.clamp_tensor,
     pytest.mark.clamp_tensor_,
 ]
-DTYPES = utils.FLOAT_DTYPES + [torch.float64]
+DTYPES = utils.FLOAT_DTYPES + ([torch.float64] if utils.fp64_is_supported else [])
 LAYOUTS = ["contiguous", "transpose", "offset_stride"]
 SCALAR_OPS = [
     "clamp",

@@ -239,10 +239,8 @@ def test_ascend_fp64_tensor_clamp(which, inplace):
 @pytest.mark.clamp_tensor
 @pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
 def test_clamp_preserves_wide_values(dtype):
-    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
-    if dtype == torch.float64 and flag_gems.vendor_name == "enflame":
-        pytest.skip("enflame GCU replaces float64 storage with float32")
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        pytest.skip("the backend does not support FP64 arithmetic")
     ref = torch.tensor([16777217, 16777219], dtype=dtype)
     inp = ref.to(flag_gems.device)
     low, high = 0, 2**30

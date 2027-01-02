@@ -127,13 +127,8 @@ def test_ge_scalar(shape, dtype):
 @pytest.mark.le
 @pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
 def test_comparisons_preserve_wide_values(dtype):
-    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
-    if dtype == torch.float64 and flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "enflame GCU has no native FP64 arithmetic; "
-            "fp64 tensors are narrowed to fp32 on device"
-        )
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        pytest.skip("the backend does not support FP64 storage/arithmetic")
     ref_a = torch.tensor([16777217, 16777218, -16777217], dtype=dtype)
     ref_b = torch.tensor([16777216, 16777218, -16777216], dtype=dtype)
     a, b = ref_a.to(flag_gems.device), ref_b.to(flag_gems.device)
@@ -186,11 +181,9 @@ def test_ascend_fp64_tensor_comparisons_special_values(dtype, neg):
 @pytest.mark.parametrize("weak_zero_dim", [False, True])
 def test_comparison_common_dtype_differs_from_arithmetic_opmath(weak_zero_dim):
     if weak_zero_dim:
-        if flag_gems.vendor_name == "mthreads":
-            pytest.skip("MThreads does not implement FP64 storage arithmetic")
-        if flag_gems.vendor_name == "enflame":
+        if not utils.fp64_is_supported:
             pytest.skip(
-                "enflame GCU400 has no FP64 storage/arithmetic; "
+                "the backend does not support FP64 storage/arithmetic; "
                 "weak float64 zero-dim operands cannot be loaded by Triton kernels"
             )
         a = torch.tensor([1.0], dtype=torch.float16)
