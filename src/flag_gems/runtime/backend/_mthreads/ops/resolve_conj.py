@@ -256,18 +256,12 @@ def resolve_conj(A: torch.Tensor):
     logger.debug("GEMS_MTHREADS RESOLVE_CONJ")
     if A.is_conj():
         # Aligned with the common op (src/flag_gems/ops/resolve_conj.py):
-        # Use clone() to resolve conjugation physically at the C++ aten::clone
-        # level, bypassing Python dispatch entirely.
-        #
-        # Previous implementation attempted Triton kernel for 2D/3D and used
-        # torch.complex(A.real, A.imag.neg()) as fallback, both of which cause
-        # infinite recursion because accessing conjugated tensor data at Python
-        # level triggers aten::resolve_conj dispatch back to this function.
-        #
-        # if len(A.shape) in (2, 3):
-        #     return resolve_conj_triton(A, is_conj=True)
-        # else:
-        #     return torch.complex(A.real, A.imag.neg())
+        # A.clone() recurses because FlagGems' clone resolves a complex
+        # input's conjugate bit by calling resolve_conj again. Clear the
+        # lazy bit first with A.conj() (a view bit toggle) and materialize
+        # the conjugated values through the Triton kernel.
+        if A.dtype in (torch.complex64, torch.complex128):
+            return resolve_conj_triton(A.conj(), True)
         return A.clone()
     else:
         return A
