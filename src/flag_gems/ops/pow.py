@@ -110,8 +110,11 @@ def tensor_tensor_gradient(x, exponent, result, g):
     dx = tl.where(e == 0, 0, g.to(compute) * scale).to(dtype)
     logx = libdevice.log(a).to(dtype).to(compute)
     logscale = (result.to(compute) * logx).to(dtype).to(compute)
-    de = g.to(compute) * tl.where((a == 0) & (e >= 0), 0, logscale)
-    return (dx, de.to(dtype))
+    # See tensor_tensor_exponent_gradient: multiply the rounded inner product
+    # in the storage dtype so its rounding cannot be folded away.
+    inner = tl.where((a == 0) & (e >= 0), 0, logscale).to(dtype)
+    de = g * inner
+    return (dx, de)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")])
@@ -134,7 +137,13 @@ def tensor_tensor_exponent_gradient(x, exponent, result, g):
     a, e = x.to(compute), exponent.to(compute)
     logx = libdevice.log(a).to(dtype).to(compute)
     scale = (result.to(compute) * logx).to(dtype).to(compute)
-    return (g.to(compute) * tl.where((a == 0) & (e >= 0), 0, scale)).to(dtype)
+    # ATen rounds the inner product to the storage dtype before multiplying by
+    # the upstream gradient. Doing that multiply in the storage dtype is
+    # bitwise identical (the exact product rounds once) and keeps the rounding
+    # visible: some backends (Iluvatar) fold the `.to(dtype).to(compute)`
+    # round-trip away at higher warp counts.
+    inner = tl.where((a == 0) & (e >= 0), 0, scale).to(dtype)
+    return g * inner
 
 
 _ASCEND = tl.constexpr(device.vendor_name == "ascend")
@@ -266,7 +275,10 @@ def _dense_pow_tensor_gradients(
     dx = tl.where(exponent == 0, 0, grad * scale).to(dtype)
     logx = libdevice.log(a).to(dtype).to(tl.float32)
     logscale = (result * logx).to(dtype).to(tl.float32)
-    de = (grad * tl.where((a == 0) & (exponent >= 0), 0, logscale)).to(dtype)
+    # Multiply the rounded inner product in the storage dtype so its rounding
+    # cannot be folded away (see tensor_tensor_exponent_gradient).
+    inner = tl.where((a == 0) & (exponent >= 0), 0, logscale).to(dtype)
+    de = grad.to(dtype) * inner
     tl.store(DX + i, dx, live)
     tl.store(DE + i, de, live)
 
