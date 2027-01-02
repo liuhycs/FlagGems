@@ -45,9 +45,12 @@ __all__ = ["sparse_mask"]
 
 # The gather/scatter kernels materialize (BLOCK_I, BLOCK_D) index tiles; the
 # 128x128 tile exceeds MetaX C550's 4 KB/thread private-memory cap, so MetaX
-# uses a 64x64 tile.
-_BLOCK_I = 64 if runtime.device.vendor_name == "metax" else 128
-_BLOCK_D = 64 if runtime.device.vendor_name == "metax" else 128
+# uses a 64x64 tile. Ascend's BiShengIR hits a UB overflow on the fp32
+# lookup kernel at 128x128 (needs 1835264 bits vs 1572864 available), so it
+# shares the smaller tile.
+_SMALL_TILE_VENDORS = ("metax", "ascend")
+_BLOCK_I = 64 if runtime.device.vendor_name in _SMALL_TILE_VENDORS else 128
+_BLOCK_D = 64 if runtime.device.vendor_name in _SMALL_TILE_VENDORS else 128
 _NUM_WARPS = 4
 
 _MAX_DIM = 8
@@ -433,6 +436,13 @@ class _SparseMaskGatherSparse(torch.autograd.Function):
         # the coalesce emits entries in key order, so the permutation used to
         # map a sorted position back to the stored row is the identity.
         keys = torch.empty(nnz_c, dtype=torch.int64, device=self_vals.device)
+        if nnz_c == 0:
+            # No stored entries in self: every mask position is a miss, so the
+            # output values stay zero and ``hit`` stays -1.  Skip the kernels
+            # entirely: Ascend rejects the zero grid of the key kernel, and a
+            # lookup over an empty table trips an aicore exception there.
+            ctx.save_for_backward(indices, hit, keys)
+            return values
         key_grid = (triton.cdiv(nnz_c, _BLOCK_I),)
         _sparse_key_kernel[key_grid](
             idx_c.reshape(-1),
@@ -608,6 +618,14 @@ def sparse_mask(self, mask, out=None):
     indices = mask._indices()
     if indices.dim() != 2:
         indices = indices.reshape(mask.sparse_dim(), -1)
+    # The kernels below index the coordinate matrix as ``k * nnz + i``
+    # (row-major [sparse_dim, nnz]).  A COO tensor built by ``to_sparse()`` on
+    # Ascend stores ``_indices()`` in column-major order (stride ``(1, nnz)``),
+    # so reading it with the row-major formula yields garbage coordinates:
+    # wrong gathered values and out-of-bounds reads that trip an aicore
+    # exception.  Materialize a contiguous row-major copy when needed.
+    if not indices.is_contiguous():
+        indices = indices.contiguous()
     sparse_dim = int(mask.sparse_dim())
     dense_dim = int(mask.dense_dim())
     sizes = tuple(mask.shape)
@@ -631,9 +649,38 @@ def sparse_mask(self, mask, out=None):
             dense_self, indices, sizes, sparse_dim, dense_dim, dense_sizes
         )
 
-    result = torch.sparse_coo_tensor(
-        indices, values, sizes, is_coalesced=bool(mask.is_coalesced())
+    # Build the descriptor through FlagGems' COO constructor when its
+    # differentiable wrapper applies (payload requires grad and the native
+    # assembly is available): that wrapper's autograd backward is a
+    # self-contained Triton gather, whereas ATen's generated
+    # ``SparseCooTensorWithDimsAndTensorsBackward0`` routes a sparse gradient
+    # through ``grad.sparse_mask(result)``, an operator torch_npu does not
+    # implement (it aborts with a DispatchStub error).  Otherwise keep the
+    # public constructor, which also covers non-differentiable inference.
+    from flag_gems.ops import sparse_coo_tensor_with_dims_and_tensors as _coo_ctor
+    from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
+        _NATIVE_WITH_TENSORS,
     )
+
+    if (
+        _NATIVE_WITH_TENSORS is not None
+        and torch.is_grad_enabled()
+        and values.requires_grad
+    ):
+        result = _coo_ctor(
+            sparse_dim,
+            dense_dim,
+            sizes,
+            indices,
+            values,
+            dtype=values.dtype,
+            device=values.device,
+            is_coalesced=bool(mask.is_coalesced()),
+        )
+    else:
+        result = torch.sparse_coo_tensor(  # allow-torch-compute
+            indices, values, sizes, is_coalesced=bool(mask.is_coalesced())
+        )
 
     if out is None:
         return result
