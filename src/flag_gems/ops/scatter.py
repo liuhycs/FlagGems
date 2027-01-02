@@ -25,6 +25,7 @@ from packaging import version
 
 from flag_gems.ops.prod import reduce_mul
 from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.index_autograd import _overwrite_rows, index_autograd
@@ -1025,6 +1026,226 @@ def _validate_scatter(inp, dim, index, src, reduce):
     return dim
 
 
+# ---------------------------------------------------------------------------
+# MetaX C550 fast path for ``scatter_add`` on contiguous 2-D tensors along the
+# last dimension (the common embedding/scatter pattern). The generic path
+# pays three full-tensor copy kernels plus a generic multi-rank coordinate
+# kernel per call. The kernels below specialise the last-dim layout so the
+# destination row is ``row * W + index`` with no modulo arithmetic, and the
+# narrow-float workspace is converted in one pass without extra casts.
+# ---------------------------------------------------------------------------
+
+
+@libentry()
+@triton.jit(do_not_specialize=["N", "S", "W", "SRC_S0", "SRC_S1"])
+def _metax_scatter_add_lastdim_kernel(
+    src,
+    index,
+    out,
+    N,
+    S,
+    W,
+    SRC_S0,
+    SRC_S1,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < N
+    row = offs // S
+    col = offs - row * S
+    idx = tl.load(index + offs, mask, 0).to(tl.int64)
+    valid = mask & (idx >= 0) & (idx < W)
+    value = tl.load(src + row * SRC_S0 + col * SRC_S1, valid, 0).to(tl.float32)
+    tl.atomic_add(out + row * W + idx, value, valid, sem="relaxed")
+
+
+@libentry()
+@triton.jit
+def _metax_copy_cast_kernel(src, dst, N, BLOCK: tl.constexpr):
+    # N is specialized: keep it out of do_not_specialize, which lowers the
+    # masked load/store to scalar accesses on MACA (1.8x slower).
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < N
+    value = tl.load(src + offs, mask, 0).to(tl.float32)
+    tl.store(dst + offs, value, mask)
+
+
+@libentry()
+@triton.jit
+def _metax_copy_kernel(src, dst, N, BLOCK: tl.constexpr):
+    # N is specialized: keep it out of do_not_specialize, which lowers the
+    # masked load/store to scalar accesses on MACA (4x slower).
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < N
+    tl.store(dst + offs, tl.load(src + offs, mask, 0), mask)
+
+
+# Legacy scatter reduce="multiply". MACA has no atomic multiply, and a
+# float32 workspace costs three full-tensor passes; instead the 16-bit types
+# CAS their own bit pattern (one rounding per update, matching native) and
+# float32 CASes the destination directly. One element per lane keeps the
+# block-wide retry loop short when several lanes collide.
+@libentry()
+@triton.jit(do_not_specialize=["S", "W", "SRC_S0", "SRC_S1"])
+def _metax_scatter_mul_lastdim_kernel(
+    src,
+    index,
+    out,
+    N,
+    S,
+    W,
+    SRC_S0,
+    SRC_S1,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < N
+    row = offs // S
+    col = offs - row * S
+    idx = tl.load(index + offs, mask, 0).to(tl.int64)
+    valid = mask & (idx >= 0) & (idx < W)
+    value = tl.load(src + row * SRC_S0 + col * SRC_S1, valid, 0)
+    dest = out + row * W + idx
+    stop = ~valid
+    done = False
+    if out.dtype.element_ty == tl.float32:
+        addr = tl.where(valid, dest, out)
+        while not done:
+            cur = tl.load(addr)
+            res = tl.where(stop, cur, cur * value)
+            cas = tl.atomic_cas(addr, cur, res, sem="relaxed")
+            stop = stop | (cur == cas)
+            done = tl.sum(stop.to(tl.int32)) == BLOCK
+    else:
+        addr = tl.where(valid, dest, out).to(tl.pointer_type(tl.int16))
+        while not done:
+            cur_bits = tl.load(addr)
+            cur = cur_bits.to(out.dtype.element_ty, bitcast=True)
+            res = tl.where(stop, cur, cur * value)
+            cas = tl.atomic_cas(
+                addr, cur_bits, res.to(tl.int16, bitcast=True), sem="relaxed"
+            )
+            stop = stop | (cur_bits == cas)
+            done = tl.sum(stop.to(tl.int32)) == BLOCK
+
+
+def _metax_scatter_lastdim_eligible(inp, dim, index, src):
+    if device.vendor_name != "metax":
+        return False
+    if not (inp.ndim == 2 and index.ndim == 2 and src.ndim == 2):
+        return False
+    if dim not in (1, -1):
+        return False
+    if inp.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    if index.dtype not in (torch.int32, torch.int64):
+        return False
+    if not (inp.is_contiguous() and index.is_contiguous()):
+        return False
+    if inp.is_neg() or index.is_neg() or src.is_neg():
+        return False
+    if inp.device.type != "cuda" or index.device != inp.device:
+        return False
+    if src.device != inp.device or src.dtype != inp.dtype:
+        return False
+    # src covers the index extent; row dims are broadcast-compatible only when
+    # equal or size one (the common case is src larger than index by padding).
+    if index.shape[1] > src.shape[1]:
+        return False
+    if index.shape[0] != inp.shape[0] or src.shape[0] < index.shape[0]:
+        return False
+    if inp.numel() > 2**31 - 1:
+        return False
+    return inp.numel() > 0 and index.numel() > 0
+
+
+def _metax_scatter_add_eligible(inp, dim, index, src, reduce):
+    if reduce != "add":
+        return False
+    return _metax_scatter_lastdim_eligible(inp, dim, index, src)
+
+
+def _metax_scatter_mul_eligible(inp, dim, index, src, reduce):
+    if reduce != "multiply":
+        return False
+    return _metax_scatter_lastdim_eligible(inp, dim, index, src)
+
+
+def _metax_scatter_mul_lastdim(inp, dim, index, src, inplace):
+    """Run the MetaX 2-D last-dim scatter-multiply; updates ``inp`` if asked.
+
+    Caller has already validated shapes and excluded autograd/overlap cases.
+    """
+    if inplace:
+        out = inp
+    else:
+        out = torch.empty_like(inp, memory_format=torch.preserve_format)
+        with torch_device_fn.device(inp.device):
+            _metax_copy_kernel[(triton.cdiv(inp.numel(), 4096),)](
+                inp, out, inp.numel(), BLOCK=4096, num_warps=4
+            )
+    n = index.numel()
+    with torch_device_fn.device(inp.device):
+        _metax_scatter_mul_lastdim_kernel[(triton.cdiv(n, 64),)](
+            src,
+            index,
+            out,
+            n,
+            index.shape[1],
+            inp.shape[1],
+            src.stride(0),
+            src.stride(1),
+            BLOCK=64,
+            num_warps=1,
+        )
+    return out
+
+
+def _metax_scatter_add_lastdim(inp, dim, index, src, inplace):
+    """Run the MetaX 2-D last-dim scatter-add; ``inp`` is updated in place.
+
+    Narrow floats accumulate through an fp32 workspace (matching the generic
+    path) but the copy in/out is fused with the dtype conversion. Caller has
+    already validated shapes and excluded autograd/overlap cases.
+    """
+    out_width = inp.shape[1]
+    s = index.shape[1]
+    n = index.numel()
+    block = 256
+    grid = (triton.cdiv(n, block),)
+    work = inp
+    talloc = None
+    if inp.dtype != torch.float32:
+        talloc = torch.empty(inp.shape, dtype=torch.float32, device=inp.device)
+        work = talloc
+        with torch_device_fn.device(inp.device):
+            _metax_copy_cast_kernel[(triton.cdiv(inp.numel(), 1024),)](
+                inp, work, inp.numel(), BLOCK=1024, num_warps=4
+            )
+    with torch_device_fn.device(inp.device):
+        _metax_scatter_add_lastdim_kernel[grid](
+            src,
+            index,
+            work,
+            n,
+            s,
+            out_width,
+            src.stride(0),
+            src.stride(1),
+            BLOCK=block,
+            num_warps=4,
+        )
+        if talloc is not None:
+            _metax_copy_cast_kernel[(triton.cdiv(inp.numel(), 1024),)](
+                talloc, inp, inp.numel(), BLOCK=1024, num_warps=4
+            )
+    return inp
+
+
 def _scatter_launch(inp, dim, index, src, reduce, out):
     if index.numel() == 0:
         return out
@@ -1102,6 +1323,12 @@ def scatter(inp, dim, index, src, reduce=None):
     ):
         return _scatter_autograd([inp, src], {"dim": dim, "index": index})
     inp, src = _scatter_value(inp), _scatter_value(src)
+    if _metax_scatter_add_eligible(inp, dim, index, src, reduce):
+        out = torch.empty_like(inp, memory_format=torch.preserve_format)
+        out.copy_(inp)
+        return _metax_scatter_add_lastdim(out, dim, index, src, False)
+    if _metax_scatter_mul_eligible(inp, dim, index, src, reduce):
+        return _metax_scatter_mul_lastdim(inp, dim, index, src, False)
     if (
         reduce is not None
         and inp.dtype
@@ -1159,6 +1386,10 @@ def scatter_(inp, dim, index, src, reduce=None):
         scatter_(inp._neg_view(), dim, index, values, reduce)
         return inp
     src = _scatter_value(src)
+    if _metax_scatter_add_eligible(inp, dim, index, src, reduce):
+        return _metax_scatter_add_lastdim(inp, dim, index, src, True)
+    if _metax_scatter_mul_eligible(inp, dim, index, src, reduce):
+        return _metax_scatter_mul_lastdim(inp, dim, index, src, True)
     if (
         reduce is not None
         and inp.dtype

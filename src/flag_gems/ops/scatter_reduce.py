@@ -172,6 +172,7 @@ def reduce_stats(
     INCLUDE: tl.constexpr,
     WIDE: tl.constexpr,
     B: tl.constexpr,
+    RESULT_ROUNDED_DX: tl.constexpr = False,
 ):
     dest = tl.program_id(0)
     XTYPE: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
@@ -243,7 +244,13 @@ def reduce_stats(
         start = tl.where(INCLUDE, x, 1.0)
         distributed = g * start * product
         exclusive = g * start * nonzero
-        dx = g * product
+        if RESULT_ROUNDED_DX:
+            # MetaX reduces 16-bit products in dtype, so match ATen's
+            # result-based backward rounding to stay within its tolerance.
+            dx = (g * masked_product).to(DTYPE).to(XTYPE) / safe_x
+            dx = dx.to(DTYPE).to(XTYPE)
+        else:
+            dx = g * product
         dx = tl.where(count > 0, dx, g)
     if not INCLUDE:
         dx = tl.where(count > 0, 0, dx)
@@ -573,6 +580,7 @@ def scatter_reduction(
             include_self,
             wide,
             min(256, triton.next_power_of_2(max(1, src.shape[dim]))),
+            RESULT_ROUNDED_DX=(flag_gems.vendor_name == "metax"),
             enable_fp_fusion=False,
         )
     if need_src and src.numel():
@@ -624,6 +632,16 @@ def scatter_reduce_backward(
 
 
 @triton.jit
+def _gather_lanes(values, lanes, idx):
+    # Register gather for narrow rows. Some backends (e.g. MetaX) reject the
+    # warp-shuffle lowering of tl.gather on blocks below 128 lanes. Select-sum
+    # never multiplies, so unselected inf/NaN lanes stay inert.
+    return tl.sum(
+        tl.where(lanes[None, :] == idx[:, None], values[None, :], 0.0), axis=1
+    )
+
+
+@triton.jit
 def _reduce_small_rows(
     G,
     X,
@@ -664,9 +682,9 @@ def _reduce_small_rows(
             (g / tl.maximum(count + INCLUDE, 1)).to(X.dtype.element_ty).to(dtype)
         )
         dx = distributed
-        ds = tl.gather(distributed, idx, 0)
+        ds = _gather_lanes(distributed, d, idx)
     else:
-        result_src = tl.gather(result, idx, 0)
+        result_src = _gather_lanes(result, d, idx)
         winners = tl.histogram(idx, BD, mask=valid & (src == result_src))
         distributed = (
             (g / (winners + (x == result).to(tl.int32)))
@@ -674,7 +692,7 @@ def _reduce_small_rows(
             .to(dtype)
         )
         dx = ((x == result).to(dtype) * distributed).to(X.dtype.element_ty).to(dtype)
-        ds = (src == result_src).to(dtype) * tl.gather(distributed, idx, 0)
+        ds = (src == result_src).to(dtype) * _gather_lanes(distributed, d, idx)
     if not INCLUDE:
         dx = tl.where(count > 0, 0, dx)
     tl.store(DX + row * D + d, dx, d < D)
