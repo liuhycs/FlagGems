@@ -136,11 +136,16 @@ def linspace(
             end = end.item()
         mid = steps // 2
         step_size = (float(end) - float(start)) / (steps - 1)
-        # MetaX C550: 128 elements per CTA is far too little work - large
-        # steps spend all their time in launch/scheduling overhead (measured
-        # 2M CTAs at 2**28 elements).  4096 elements per CTA reaches ~1.6
-        # TB/s (2**28: 5576 us -> 685 us).
-        BLOCK_SIZE = 4096
+        # MetaX C550: blocks that are too large under-parallelize small step
+        # counts (launch bound), while too small a block wastes scheduling
+        # overhead on huge outputs. 128 elements with one warp matches native
+        # for small step counts; 1024 elements with four warps is fastest
+        # across the whole large range (e.g. 527M bf16 steps: 1.75 ms vs
+        # 3.47 ms with 4096/8).
+        if steps <= 262144:
+            BLOCK_SIZE, num_warps = 128, 1
+        else:
+            BLOCK_SIZE, num_warps = 1024, 4
         grid = (triton.cdiv(steps, BLOCK_SIZE),)
         linspace_kernel[grid](
             out,
@@ -151,6 +156,6 @@ def linspace(
             step_size,
             steps,
             BLOCK_SIZE=BLOCK_SIZE,
-            num_warps=8,
+            num_warps=num_warps,
         )
         return out
