@@ -854,16 +854,37 @@ def _perf_entries_for_op(raw_data, op):
     ``histogram.bin_ct`` / ``histogram.bins_tensor``), so collect every entry
     whose normalized key is ``op`` or starts with ``<op>_``: a failing sibling
     case has to count even when the default case passes.
+
+    In-place operators keep the trailing underscore in their id
+    (``div_``, ``fill_``, ``scatter_``), while their benchmarks record the
+    variant as ``<base>_<variant>_`` (``div_tensor_``, ``fill_scalar_``,
+    ``scatter_src_``), so match those too.  A trailing digit suffix is also
+    accepted for alias ids whose benchmark op_name appends one
+    (``unique`` -> ``unique2``).
     """
     normalized_op = _normalize_perf_key(op)
+    inplace = normalized_op.endswith("_")
+    base_op = normalized_op.rstrip("_")
     entries = []
     for key, entry in raw_data.items():
         if not isinstance(entry, dict):
             continue
         normalized_key = _normalize_perf_key(key)
-        if normalized_key == normalized_op or normalized_key.startswith(
+        matched = normalized_key == normalized_op or normalized_key.startswith(
             normalized_op + "_"
-        ):
+        )
+        if not matched and inplace and normalized_key.endswith("_"):
+            matched = normalized_key.startswith(base_op + "_")
+        if not matched and not inplace:
+            # e.g. ``unique`` (alias of aten::_unique2) is recorded under
+            # ``unique2`` as the benchmark op_name.
+            suffix = normalized_key[len(normalized_op) :]
+            matched = (
+                normalized_key.startswith(normalized_op)
+                and suffix != ""
+                and suffix.isdigit()
+            )
+        if matched:
             entries.append(entry)
     return entries
 
