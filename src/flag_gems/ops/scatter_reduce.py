@@ -241,10 +241,25 @@ def reduce_stats(
         exclusive = distributed
     if WIDE and REDUCE == "prod":
         start = tl.where(INCLUDE, x, 1.0)
-        distributed = g * start * product
-        exclusive = g * start * nonzero
-        dx = g * product
-        dx = tl.where(count > 0, dx, g)
+        dist_wide = g * start * product
+        excl_wide = g * start * nonzero
+        dx_wide = g * product
+        dx_wide = tl.where(count > 0, dx_wide, g)
+        # Near the low-precision subnormal floor the rounded forward result
+        # loses most mantissa bits; native autograd derives the gradients
+        # from that rounded value, so mirror its DTYPE rounding there. In the
+        # normal range the fp32 product is at least as accurate and matches
+        # the float64 reference more closely.
+        TINY: tl.constexpr = (
+            6.103515625e-05
+            if DTYPE == tl.float16
+            else (1.1754943508222875e-38 if DTYPE == tl.bfloat16 else 0.0)
+        )
+        mag = tl.where(result < 0.0, -result, result)
+        normal = mag >= TINY
+        dx = tl.where(normal, dx_wide, dx)
+        distributed = tl.where(normal, dist_wide, distributed)
+        exclusive = tl.where(normal, excl_wide, exclusive)
     if not INCLUDE:
         dx = tl.where(count > 0, 0, dx)
     tl.store(DX + dest, dx)
@@ -2784,6 +2799,11 @@ def scatter_reduce(
         [inp, src],
         {"dim": dim, "index": index, "reduce": reduce, "include_self": include_self},
     )
+
+
+# Let the registrar drop the Autograd key for forward-only overrides that
+# replaced this implementation after import.
+scatter_reduce.attaches_autograd = True
 
 
 def scatter_reduce_(inp, dim, index, src, reduce, *, include_self=True):

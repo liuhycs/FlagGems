@@ -254,9 +254,15 @@ def _scatter_reduce_linked_product(inp, index, src, include_self, result=None):
     return result
 
 
+def _needs_autograd(*tensors):
+    return torch.is_grad_enabled() and any(
+        isinstance(t, torch.Tensor) and t.requires_grad for t in tensors
+    )
+
+
 def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
     logger.debug("GEMS_MTHREADS SCATTER_REDUCE")
-    if reduce == "prod":
+    if reduce == "prod" and not _needs_autograd(inp, src):
         result = _try_rowwise_product(inp, dim, index, src, include_self)
         if result is not None:
             return result
@@ -272,9 +278,13 @@ def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
     )
 
 
+# Delegates differentiable calls to the generic ``_scatter_autograd`` path.
+scatter_reduce.attaches_autograd = True
+
+
 def scatter_reduce_(inp, dim, index, src, reduce, *, include_self=True):
     logger.debug("GEMS_MTHREADS SCATTER_REDUCE_")
-    if reduce == "prod":
+    if reduce == "prod" and not _needs_autograd(inp, src):
         result = _try_rowwise_product(
             inp,
             dim,
@@ -324,7 +334,7 @@ def scatter_reduce_out(
     out=None,
 ):
     logger.debug("GEMS_MTHREADS SCATTER_REDUCE_TWO_OUT")
-    if reduce == "prod":
+    if reduce == "prod" and not _needs_autograd(inp, src):
         if out is not None and out.dtype != inp.dtype:
             raise RuntimeError(
                 f"Expected out tensor to have dtype {inp.dtype}, but got {out.dtype} instead"

@@ -196,6 +196,7 @@ def test_registered_forward_backward(op):
         utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
         if (
             flag_gems.scatter_reduce.__module__ == "flag_gems.ops.scatter_reduce"
+            or getattr(flag_gems.scatter_reduce, "attaches_autograd", False)
             or flag_gems.vendor_name == "ascend"
         ):
             assert type(actual.grad_fn).__name__ in (
@@ -461,8 +462,11 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
             reduce=reduction,
             include_self=include,
         )
-        if x.device.type == "npu" and len(set(ranks)) > 1:
-            # ACL requires equal ranks. Keep the original shapes for both
+        if x.device.type in ("musa", "npu") and (
+            len(set(ranks)) > 1 or x.device.type == "musa"
+        ):
+            # ACL requires equal ranks; muDNN also does not support 0-d
+            # destinations at all. Keep the original shapes for both
             # FlagGems and the independent CPU reference below.
             expected = forward(
                 [ref.reshape(1) for ref in refs], dict(p, index=index.reshape(1))
@@ -512,6 +516,7 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
                 NoNativeCompute()
                 if not registered
                 or flag_gems.scatter_reduce is flag_gems.ops.scatter_reduce
+                or getattr(flag_gems.scatter_reduce, "attaches_autograd", False)
                 or flag_gems.vendor_name == "ascend"
                 else nullcontext()
             ):
