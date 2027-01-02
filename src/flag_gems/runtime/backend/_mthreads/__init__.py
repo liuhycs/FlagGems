@@ -14,6 +14,10 @@
 
 from backend_utils import VendorDescriptor
 
+# Patch MUSA libdevice symbols (fast div_rn/div_rz, fp32 add_rn, boolean
+# isnan/isinf) before flag_gems.utils.triton_lang_helper binds them.
+from . import libdevice_compat as _libdevice_compat  # noqa: F401
+
 vendor_info = VendorDescriptor(
     vendor_name="mthreads",
     device_name="musa",
