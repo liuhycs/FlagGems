@@ -28,7 +28,8 @@ from flag_gems.utils.device_info import get_device_capability
 # so keep the real fp8 dtype there instead of the float32 fallback (whose
 # absmax/float32_max scale is subnormal and flushes to zero on that device).
 if torch_device_fn.is_available() and (
-    get_device_capability() >= (9, 0) or runtime.device.vendor_name == "iluvatar"
+    get_device_capability() >= (9, 0)
+    or runtime.device.vendor_name in ("iluvatar", "mthreads")
 ):
     SUPPORTED_FP8_DTYPE = torch.float8_e4m3fn
 else:
