@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -91,6 +92,12 @@ UNROLL = 4
 
 def normal_(self, mean=0, std=1, *, generator=None):
     logger.debug("GEMS_MTHREADS NORMAL_")
+    # Keep the generic autograd contract (leaf check, zero backward,
+    # version bump) for differentiable inputs.
+    from flag_gems.ops.normal import normal_ as generic_normal_
+
+    if torch.is_grad_enabled() and self.requires_grad:
+        return generic_normal_(self, mean, std, generator=generator)
     shape = self.shape
     device = self.device
     N = volume(shape)
@@ -101,4 +108,5 @@ def normal_(self, mean=0, std=1, *, generator=None):
     )
     with torch_device_fn.device(device):
         normal_kernel[grid_fn](self, N, mean, std, philox_seed, philox_offset)
+    torch.autograd.graph.increment_version(self)
     return self
