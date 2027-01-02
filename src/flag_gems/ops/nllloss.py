@@ -475,6 +475,10 @@ def nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index=
     target = copy_tensor(target)
     weight = None if weight is None else copy_tensor(weight)
 
+    fast = _nll_loss_forward_fast(self, target, weight, reduction, ignore_index)
+    if fast is not None:
+        return fast
+
     if reduction == 0:
         out = torch.empty(shape, dtype=self.dtype, device=self.device)
     elif reduction == 1:
@@ -603,6 +607,173 @@ class NllLoss2dForwardFunction(torch.autograd.Function):
         return (grad_input, None, None, None, None)
 
 
+_TORCH_TO_TL = {
+    torch.float16: tl.float16,
+    torch.bfloat16: tl.bfloat16,
+    torch.float32: tl.float32,
+}
+
+# BLOCK=256 with 4 warps (two 64-lane MetaX wavefronts per block) keeps
+# launch-bound small shapes around 11 us while still exposing enough
+# programs for large inputs; see _NLL_LOSS_MAX_PROGS.
+_NLL_LOSS_BLOCK = 256
+_NLL_LOSS_NUM_WARPS = 4
+_NLL_LOSS_MAX_PROGS = 2048
+
+
+@triton.jit(do_not_specialize=["ignore_index"])
+def nll_loss_forward_fast_kernel(
+    inp_ptr,
+    tgt_ptr,
+    wgt_ptr,
+    partial_ptr,
+    out_ptr,
+    tw_ptr,
+    C,
+    S,
+    total,
+    num_progs,
+    ignore_index,
+    HAS_WGT: tl.constexpr,
+    REDUCTION: tl.constexpr,
+    OUT_T: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One-pass nll_loss over ``(N, C, S)`` inputs and ``(N, S)`` targets.
+
+    The input is viewed as (N, C, S) (S is 1 for 2D inputs and H*W for
+    spatial inputs) and the target as (N, S), so a single flat scan over
+    ``N*S`` elements covers every shape. Each program reduces a strided
+    slice of targets into a scratch buffer of ``(loss, weight)`` pairs (no
+    zero-initialisation required); the caller then runs a single-block
+    finalize kernel that also converts the fp32 partial sums into the
+    requested output dtype, avoiding the extra allocate-and-cast kernels
+    the generic wrapper needed. Small inputs (one program) finalize in
+    place, so the common case is a single kernel launch.
+    """
+    pid = tl.program_id(0)
+    acc_loss = tl.zeros((BLOCK,), tl.float32)
+    acc_weight = tl.zeros((BLOCK,), tl.float32)
+    for start in range(pid * BLOCK, total, num_progs * BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < total
+        n = offs // S
+        s = offs - n * S
+        tgt = tl.load(tgt_ptr + offs, mask=mask, other=0).to(tl.int64)
+        valid = mask & (tgt != ignore_index) & (tgt >= 0) & (tgt < C)
+        tgt_safe = tl.where(valid, tgt, 0).to(tl.int32)
+        inp = tl.load(inp_ptr + (n * C + tgt_safe) * S + s, mask=valid, other=0.0).to(
+            tl.float32
+        )
+        if HAS_WGT:
+            wgt = tl.load(wgt_ptr + tgt_safe, mask=valid, other=0.0).to(tl.float32)
+        else:
+            wgt = tl.where(valid, 1.0, 0.0)
+        loss = tl.where(valid, -inp * wgt, 0.0)
+        if REDUCTION == 0:
+            tl.store(out_ptr + offs, loss.to(OUT_T), mask=mask)
+        else:
+            acc_loss += loss
+            acc_weight += wgt
+    if REDUCTION == 0:
+        if pid == 0:
+            tl.store(tw_ptr, tl.zeros((), OUT_T))
+        return
+    block_loss = tl.sum(acc_loss, 0)
+    block_weight = tl.sum(acc_weight, 0)
+    if num_progs == 1:
+        if REDUCTION == 1:
+            tl.store(out_ptr, (block_loss / block_weight).to(OUT_T))
+        else:
+            tl.store(out_ptr, block_loss.to(OUT_T))
+        tl.store(tw_ptr, block_weight.to(OUT_T))
+    else:
+        tl.store(partial_ptr + pid, block_loss)
+        tl.store(partial_ptr + num_progs + pid, block_weight)
+
+
+@triton.jit(do_not_specialize=["num_progs"])
+def nll_loss_forward_finalize_kernel(
+    partial_ptr,
+    out_ptr,
+    tw_ptr,
+    num_progs,
+    REDUCTION: tl.constexpr,
+    OUT_T: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.arange(0, BLOCK)
+    mask = i < num_progs
+    loss = tl.sum(tl.load(partial_ptr + i, mask, 0.0), 0)
+    weight = tl.sum(tl.load(partial_ptr + num_progs + i, mask, 0.0), 0)
+    if REDUCTION == 1:
+        result = loss / weight
+    else:
+        result = loss
+    tl.store(out_ptr, result.to(OUT_T))
+    tl.store(tw_ptr, weight.to(OUT_T))
+
+
+def _nll_loss_forward_fast(self, target, weight, reduction, ignore_index):
+    """Fast path for fp16/bf16/fp32 contiguous inputs of any rank >= 1."""
+    if self.dtype not in _TORCH_TO_TL:
+        return None
+    if not (self.is_contiguous() and target.is_contiguous()):
+        return None
+    if weight is not None and not weight.is_contiguous():
+        return None
+    n = 1 if self.ndim == 1 else self.shape[0]
+    c = self.shape[0] if self.ndim == 1 else self.shape[1]
+    nc = n * c
+    s = self.numel() // nc if nc else 0
+    total = n * s
+    if target.numel() != total:
+        return None
+    if reduction == 0:
+        out = torch.empty(tuple(target.shape), dtype=self.dtype, device=self.device)
+    else:
+        out = torch.empty((), dtype=self.dtype, device=self.device)
+    tw = torch.empty((), dtype=self.dtype, device=self.device)
+    has_wgt = weight is not None
+    out_arg = self if weight is None else weight
+    num_progs = max(1, min(triton.cdiv(total, _NLL_LOSS_BLOCK), _NLL_LOSS_MAX_PROGS))
+    partial = (
+        torch.empty(2 * num_progs, dtype=torch.float32, device=self.device)
+        if reduction != 0 and num_progs > 1
+        else tw
+    )
+    with torch_device_fn.device(self.device):
+        nll_loss_forward_fast_kernel[(num_progs,)](
+            self,
+            target,
+            out_arg,
+            partial,
+            out,
+            tw,
+            c,
+            max(s, 1),
+            total,
+            num_progs,
+            ignore_index,
+            HAS_WGT=has_wgt,
+            REDUCTION=reduction,
+            OUT_T=_TORCH_TO_TL[self.dtype],
+            BLOCK=_NLL_LOSS_BLOCK,
+            num_warps=_NLL_LOSS_NUM_WARPS,
+        )
+        if reduction != 0 and num_progs > 1:
+            nll_loss_forward_finalize_kernel[(1,)](
+                partial,
+                out,
+                tw,
+                num_progs,
+                REDUCTION=reduction,
+                OUT_T=_TORCH_TO_TL[self.dtype],
+                BLOCK=max(1, triton.next_power_of_2(num_progs)),
+            )
+    return out, tw
+
+
 def nll_loss_forward_raw(self, target, weight=None, reduction=1, ignore_index=-100):
     logger.debug("GEMS NLL_LOSS_FWD")
     assert self.ndim <= 2, "Invalid input ndim"
@@ -614,6 +785,10 @@ def nll_loss_forward_raw(self, target, weight=None, reduction=1, ignore_index=-1
     self = copy_tensor(self)
     target = copy_tensor(target)
     weight = None if weight is None else copy_tensor(weight)
+
+    fast = _nll_loss_forward_fast(self, target, weight, reduction, ignore_index)
+    if fast is not None:
+        return fast
 
     if reduction == 0:
         out = torch.empty(shape, dtype=self.dtype, device=self.device)
