@@ -249,7 +249,6 @@
 - upsample_nearest_exact1d_backward_grad_input
 - upsample_nearest_exact2d
 - upsample_nearest_exact2d_out
-- upsample_nearest_exact3d
 - upsample_nearest_exact3d_backward
 - validate_compressed_sparse_indices
 - validate_sparse_bsc_tensor_args

@@ -21,12 +21,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._upsample_nearest_exact3d import (
-    _compute_out_size,
-    _extract_io_and_params,
-    _parse_scale_3d,
-    _parse_size_3d,
-)
+from flag_gems.ops._upsample_nearest_exact3d import _extract_io_and_params
 from flag_gems.ops._upsample_nearest_exact3d import (
     _prepare_out_tensor as _generic_prepare_out_tensor,
 )
