@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import weakref
 
 import torch
 import triton
@@ -53,6 +54,32 @@ _CONTIGUOUS_GATHER_MIN_UPDATES = {
 _FALLBACK_KEYSET = torch._C.DispatchKeySet(
     torch._C.DispatchKey.CompositeExplicitAutograd
 )
+_NATIVE_KEYS = None
+_NATIVE_COPY = None
+if hasattr(torch.library, "get_kernel") and hasattr(
+    torch._C.DispatchKey, "PrivateUse1"
+):
+    try:
+        _NATIVE_KEYS = torch._C.DispatchKeySet(torch._C.DispatchKey.PrivateUse1)
+        _NATIVE_COPY = torch.library.get_kernel(
+            torch.ops.aten.copy_.default, "PrivateUse1"
+        )
+    except Exception:  # pragma: no cover - older torch builds
+        _NATIVE_COPY = None
+
+
+def _fast_clone(tensor):
+    """Allocate a contiguous copy using the vendor copy kernel when available.
+
+    FlagGems' ``Tensor.clone``/``copy_`` overrides add substantial Python
+    dispatch cost on small tensors; the captured native kernel copies the same
+    storage with much less host overhead.
+    """
+    if _NATIVE_COPY is not None and tensor.is_contiguous():
+        out = torch.empty_like(tensor, memory_format=torch.contiguous_format)
+        _NATIVE_COPY.call_boxed(_NATIVE_KEYS, out, tensor, False)
+        return out
+    return tensor.clone()
 
 
 def _resolve_index_for_kernel(index):
@@ -133,8 +160,57 @@ def _index_add_validate_kernel(
     tl.atomic_or(status, tl.max(bad.to(tl.int32)), mask=tl.max(bad.to(tl.int32)) != 0)
 
 
+def _index_version(index):
+    try:
+        return index._version
+    except RuntimeError:
+        # Inference tensors do not track a version counter.
+        return None
+
+
+# Bounds-validation results keyed by tensor identity + version so repeated
+# calls with an unchanged index avoid a device-to-host synchronization.
+_VALIDATION_CACHE = {}
+_VALIDATION_CACHE_MAX = 64
+
+
+def _cached_bounds_valid(index, upper_bound):
+    entry = _VALIDATION_CACHE.get(id(index))
+    if entry is None:
+        return False
+    ref, version, bound, valid = entry
+    if ref() is index and version == _index_version(index) and bound == upper_bound:
+        if not valid:
+            raise AssertionError(_INDEX_OUT_OF_BOUNDS_MESSAGE)
+        return True
+    _VALIDATION_CACHE.pop(id(index), None)
+    return False
+
+
+def _cache_bounds_result(index, upper_bound, valid):
+    version = _index_version(index)
+    if version is None:
+        return
+    key = id(index)
+
+    def _remove(ref, key=key):
+        entry = _VALIDATION_CACHE.get(key)
+        if entry is not None and entry[0] is ref:
+            _VALIDATION_CACHE.pop(key, None)
+
+    try:
+        ref = weakref.ref(index, _remove)
+    except TypeError:
+        return
+    _VALIDATION_CACHE[key] = (ref, version, upper_bound, valid)
+    while len(_VALIDATION_CACHE) > _VALIDATION_CACHE_MAX:
+        _VALIDATION_CACHE.pop(next(iter(_VALIDATION_CACHE)))
+
+
 def _validate_indices_once(index, upper_bound):
     if index.numel() == 0:
+        return
+    if _cached_bounds_valid(index, upper_bound):
         return
     status = torch.zeros((1,), dtype=torch.int32, device=index.device)
     grid = (triton.cdiv(index.numel(), _UNIQUE_DETECTOR_BLOCK),)
@@ -142,7 +218,9 @@ def _validate_indices_once(index, upper_bound):
         _index_add_validate_kernel[grid](
             status, index, index.numel(), upper_bound, BLOCK=_UNIQUE_DETECTOR_BLOCK
         )
-    if int(status.cpu().item()):
+    valid = not int(status.cpu().item())
+    _cache_bounds_result(index, upper_bound, valid)
+    if not valid:
         raise AssertionError(_INDEX_OUT_OF_BOUNDS_MESSAGE)
 
 
@@ -434,7 +512,7 @@ def _try_run_contiguous_index_add_path(inp, dim, index, src, alpha, inplace):
         return None
     dim = _validate_bf16_index_add_args(inp, dim, index, src)
     if index.numel() == 0:
-        return inp if inplace else inp.clone()
+        return inp if inplace else _fast_clone(inp)
     if dim != inp.ndim - 1:
         return None
     if not _metadata_fits_int32(inp.size(dim), index.numel()):
@@ -442,15 +520,36 @@ def _try_run_contiguous_index_add_path(inp, dim, index, src, alpha, inplace):
     if _should_use_contiguous_gather(inp, dim, inplace):
         return _run_generic_gather(inp, dim, index, src, alpha, inplace)
     _validate_indices_once(index, inp.size(dim))
-    out = inp if inplace else inp.clone()
+    out = inp if inplace else _fast_clone(inp)
     rows = src.numel() // index.numel()
+    n_idx = index.numel()
+    if rows <= 256 and n_idx <= 4096:
+        # Small-shape configuration: narrow tiles expose enough programs and
+        # avoid emitting oversized index blocks on MTT S5000.
+        bm = 1 if rows <= 64 else 8
+        bn = min(32 if rows <= 64 else 8, triton.next_power_of_2(n_idx))
+        grid = (triton.cdiv(rows, bm), triton.cdiv(n_idx, bn))
+        with torch_device_fn.device(inp.device):
+            _index_add_relaxed_kernel[grid](
+                out,
+                index,
+                src,
+                rows,
+                n_idx,
+                alpha,
+                inp.size(dim),
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=4,
+            )
+        return out
     grid = lambda meta: (
         triton.cdiv(rows, meta["BLOCK_M"]),
-        triton.cdiv(index.numel(), meta["BLOCK_N"]),
+        triton.cdiv(n_idx, meta["BLOCK_N"]),
     )
     with torch_device_fn.device(inp.device):
         _index_add_relaxed_kernel[grid](
-            out, index, src, rows, index.numel(), alpha, inp.size(dim)
+            out, index, src, rows, n_idx, alpha, inp.size(dim)
         )
     return out
 
@@ -1197,11 +1296,10 @@ def index_add(inp, dim, index, src, alpha=1):
 
     # Bounds check: the common op (src/flag_gems/ops/index_add.py) performs this
     # inside the Triton kernel. Other backends (kunlunxin, ascend, cambricon) do
-    # it in Python instead, which we follow here.
-    # Use min/max to avoid allocating full-size boolean tensors.
-    idx_min = index.min().item()
-    idx_max = index.max().item()
-    assert idx_min >= 0 and idx_max < inp_len, "0 <= index < self.size(dim)"
+    # it in Python instead, which we follow here.  The one-pass validator is
+    # cached per (index tensor, version, bound) to avoid a host synchronization
+    # on repeated calls (e.g. inference loops or benchmarks).
+    _validate_indices_once(index, inp_len)
 
     # Move target dim to last position for coalesced memory access
     final_dim = inp.ndim - 1
@@ -1268,11 +1366,10 @@ def index_add_(inp, dim, index, src, alpha=1):
 
     # Bounds check: the common op (src/flag_gems/ops/index_add.py) performs this
     # inside the Triton kernel. Other backends (kunlunxin, ascend, cambricon) do
-    # it in Python instead, which we follow here.
-    # Use min/max to avoid allocating full-size boolean tensors.
-    idx_min = index.min().item()
-    idx_max = index.max().item()
-    assert idx_min >= 0 and idx_max < inp_len, "0 <= index < self.size(dim)"
+    # it in Python instead, which we follow here.  The one-pass validator is
+    # cached per (index tensor, version, bound) to avoid a host synchronization
+    # on repeated calls (e.g. inference loops or benchmarks).
+    _validate_indices_once(index, inp_len)
 
     # Move target dim to last position
     final_dim = inp.ndim - 1
