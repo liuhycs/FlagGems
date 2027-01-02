@@ -58,6 +58,7 @@ TEST_FILE_RE = re.compile(r"^tests/test_(.+)\.py$")
 # entry points themselves. Keep this list path-exact so every other unresolved
 # generic implementation still requires its own tests.
 OPS_HELPER_OWNERS = {
+    "src/flag_gems/ops/fft_reg.py": "_fft_c2r",
     "src/flag_gems/ops/row_topk.py": "topk",
     "src/flag_gems/ops/selection_radix.py": "topk",
 }

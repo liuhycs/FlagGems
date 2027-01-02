@@ -27,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as _runtime_device
 from flag_gems.runtime import torch_device_fn
 
 MAX_REG_FFT = 4096
@@ -50,27 +51,53 @@ def fft_tables(n: int, device: torch.device):
     if cached is not None:
         return cached
     log_n = n.bit_length() - 1
-    tw_r = torch.empty(n - 1, device=device, dtype=torch.float32)
-    tw_i = torch.empty(n - 1, device=device, dtype=torch.float32)
-    offset = 0
+    tw_r_vals = []
+    tw_i_vals = []
     for s in range(log_n):
         half = 1 << s
-        j = torch.arange(half, device=device, dtype=torch.float32)
-        angle = (-2.0 * math.pi / (2 * half)) * j
-        tw_r[offset : offset + half] = torch.cos(angle)
-        tw_i[offset : offset + half] = torch.sin(angle)
-        offset += half
-    bits = torch.arange(n, device=device, dtype=torch.int32)
-    bitrev = torch.zeros_like(bits)
+        angles = [-2.0 * math.pi * j / (2 * half) for j in range(half)]
+        tw_r_vals.extend(math.cos(angle) for angle in angles)
+        tw_i_vals.extend(math.sin(angle) for angle in angles)
+    bitrev_vals = [0]
     for _ in range(log_n):
-        bitrev = (bitrev << 1) | (bits & 1)
-        bits = bits >> 1
+        bitrev_vals = [2 * r for r in bitrev_vals] + [2 * r + 1 for r in bitrev_vals]
+    bitrev = torch.tensor(bitrev_vals, device=device, dtype=torch.int32)
+    tw_r = torch.tensor(tw_r_vals, device=device, dtype=torch.float32)
+    tw_i = torch.tensor(tw_i_vals, device=device, dtype=torch.float32)
     _TABLE_CACHE[key] = (bitrev, tw_r, tw_i)
     return bitrev, tw_r, tw_i
 
 
 @triton.jit
-def _fft_stage(xr, xi, twr, twi, B: tl.constexpr, H: tl.constexpr, N: tl.constexpr):
+def _fft_stage(
+    xr,
+    xi,
+    twr,
+    twi,
+    B: tl.constexpr,
+    H: tl.constexpr,
+    N: tl.constexpr,
+    USE_GATHER: tl.constexpr,
+):
+    if USE_GATHER:
+        # Index-based butterfly.  The Ascend backend miscompiles composed
+        # 3-D trans/reshape/split butterfly stages, so it uses gathers over
+        # the register vector instead of the layout-shuffling formulation.
+        offs = tl.arange(0, N)
+        bit = offs & H
+        i0 = offs - bit
+        i1 = i0 + H
+        ar = tl.gather(xr, i0, axis=0)
+        br = tl.gather(xr, i1, axis=0)
+        ai = tl.gather(xi, i0, axis=0)
+        bi = tl.gather(xi, i1, axis=0)
+        j = offs & (H - 1)
+        wr = tl.load(twr + j)
+        wi = tl.load(twi + j)
+        tr = br * wr - bi * wi
+        ti = br * wi + bi * wr
+        sign = tl.where(bit == 0, 1.0, -1.0)
+        return ar + sign * tr, ai + sign * ti
     # Butterfly on blocks of 2H elements: (B, 2, H) -> split the two halves.
     xr3 = tl.trans(tl.reshape(xr, (B, 2, H)), 0, 2, 1)
     xi3 = tl.trans(tl.reshape(xi, (B, 2, H)), 0, 2, 1)
@@ -101,6 +128,7 @@ def _r2c_reg_kernel(
     LOG_N: tl.constexpr,
     ONESIDED: tl.constexpr,
     DBL: tl.constexpr,
+    USE_GATHER: tl.constexpr,
 ):
     row = tl.program_id(0)
     offs = tl.arange(0, N)
@@ -109,7 +137,14 @@ def _r2c_reg_kernel(
     xi = tl.zeros([N], dtype=tl.float32)
     for s in tl.static_range(LOG_N):
         xr, xi = _fft_stage(
-            xr, xi, twr + (1 << s) - 1, twi + (1 << s) - 1, N // (2 << s), 1 << s, N
+            xr,
+            xi,
+            twr + (1 << s) - 1,
+            twi + (1 << s) - 1,
+            N // (2 << s),
+            1 << s,
+            N,
+            USE_GATHER,
         )
     xr = xr * scale
     xi = xi * scale
@@ -143,6 +178,7 @@ def _c2c_reg_kernel(
     N: tl.constexpr,
     LOG_N: tl.constexpr,
     INVERSE: tl.constexpr,
+    USE_GATHER: tl.constexpr,
 ):
     row = tl.program_id(0)
     offs = tl.arange(0, N)
@@ -153,7 +189,14 @@ def _c2c_reg_kernel(
         xi = -xi
     for s in tl.static_range(LOG_N):
         xr, xi = _fft_stage(
-            xr, xi, twr + (1 << s) - 1, twi + (1 << s) - 1, N // (2 << s), 1 << s, N
+            xr,
+            xi,
+            twr + (1 << s) - 1,
+            twi + (1 << s) - 1,
+            N // (2 << s),
+            1 << s,
+            N,
+            USE_GATHER,
         )
     if INVERSE:
         xi = -xi
@@ -178,6 +221,7 @@ def _c2r_reg_kernel(
     N_IN: tl.constexpr,
     N_OUT: tl.constexpr,
     LOG_N_OUT: tl.constexpr,
+    USE_GATHER: tl.constexpr,
 ):
     """Inverse (unscaled) transform of a onesided spectrum, real output.
 
@@ -223,6 +267,7 @@ def _c2r_reg_kernel(
             N_OUT // (2 << s),
             1 << s,
             N_OUT,
+            USE_GATHER,
         )
     xo = row * row_stride + offs
     tl.store(out_ptr + xo, (vr * scale), mask=offs < N_OUT)
@@ -255,9 +300,12 @@ def run_r2c(x: torch.Tensor, onesided: bool, scale: float, double_bins: int = 0)
             LOG_N=n.bit_length() - 1,
             ONESIDED=onesided,
             DBL=double_bins,
+            USE_GATHER=_runtime_device.vendor_name == "ascend",
             num_warps=4,
         )
-    return torch.view_as_complex(torch.stack((out_r, out_i), dim=-1)).reshape(shape)
+    return torch.view_as_complex(
+        torch.cat((out_r.unsqueeze(-1), out_i.unsqueeze(-1)), dim=-1)
+    ).reshape(shape)
 
 
 def run_c2c(x: torch.Tensor, inverse: bool, scale: float):
@@ -289,9 +337,12 @@ def run_c2c(x: torch.Tensor, inverse: bool, scale: float):
             N=n,
             LOG_N=n.bit_length() - 1,
             INVERSE=inverse,
+            USE_GATHER=_runtime_device.vendor_name == "ascend",
             num_warps=4,
         )
-    return torch.view_as_complex(torch.stack((out_r, out_i), dim=-1)).reshape(shape)
+    return torch.view_as_complex(
+        torch.cat((out_r.unsqueeze(-1), out_i.unsqueeze(-1)), dim=-1)
+    ).reshape(shape)
 
 
 def run_c2r(x: torch.Tensor, out_len: int, scale: float, double_bins: int = 0):
@@ -321,6 +372,7 @@ def run_c2r(x: torch.Tensor, out_len: int, scale: float, double_bins: int = 0):
             N_IN=n_in,
             N_OUT=out_len,
             LOG_N_OUT=out_len.bit_length() - 1,
+            USE_GATHER=_runtime_device.vendor_name == "ascend",
             num_warps=4,
         )
     return out.reshape(shape)
