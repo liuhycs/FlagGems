@@ -176,6 +176,7 @@ from .column_stack import column_stack
 from .column_stack_out import column_stack_out
 from .conv1d import conv1d
 from .conv2d import conv2d
+from .conv3d import conv3d
 from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import (  # noqa: F401
@@ -541,6 +542,7 @@ __all__ = [
     "constant_pad_nd",
     "conv1d",
     "conv2d",
+    "conv3d",
     "conv_tbc",
     "conv_tbc_backward",
     "conv_transpose1d",
