@@ -25,8 +25,9 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 # A wide tile keeps the per-iteration histogram setup (shared-memory counter
-# clear) amortised over many samples; 8192 float32 is 32 KB, well inside UB.
-_BLOCK_SIZE = 8192
+# clear) amortised over many samples; 4096 int32 counters leave headroom for
+# the histogram scratch inside the 192 KiB unified buffer.
+_BLOCK_SIZE = 4096
 # Cap on the number of programs.  Beyond this the per-program register
 # accumulator and the closing vector atomic stop paying for themselves.
 _MAX_GRID_X = 1024
@@ -46,7 +47,7 @@ def histc_kernel(
     BLOCK_SIZE: tl.constexpr,
     TAIL: tl.constexpr,
 ):
-    """Compute a histogram of ``inp_ptr`` into the ``bins`` counters at ``out_ptr``.
+    """Accumulate the histogram of ``inp_ptr`` into the int32 counters at ``out_ptr``.
 
     Each program builds a per-block histogram in shared memory with
     ``tl.histogram`` and accumulates it in registers, so the global atomic
@@ -54,6 +55,12 @@ def histc_kernel(
     element.  The launch grid is capped (see ``_MAX_GRID_X``) and the loop walks
     the remaining blocks, which keeps huge inputs from overflowing the device's
     grid-dimension limit.
+
+    The counters are always int32; the host narrows them to the requested output
+    dtype.  Doing the narrowing in PyTorch (instead of ``acc.to(int8)`` in the
+    kernel) keeps the int8/uint8 results bit-identical to the device's native
+    ``histc``: ACL's int->int8 cast rounds the counter (e.g. 3279 -> -48)
+    whereas a Triton narrowing cast wraps it modulo 256 (3279 -> -49).
 
     ``bin_scale`` is precomputed on the host (one division per element is slow
     on accelerators without a hardware divide).  When the sample count is not a
@@ -66,8 +73,8 @@ def histc_kernel(
     bin_ids = tl.arange(0, BINS_PAD)
     valid_bins = bin_ids < bins
     lanes = tl.arange(0, BLOCK_SIZE)
-    # Accumulate in int32: the counter vector is converted to the output dtype
-    # once, instead of once per iteration.
+    # Accumulate in int32 so a large histogram wrapped to int8/uint8 does not
+    # corrupt its intermediate counts.
     acc = tl.zeros([BINS_PAD], dtype=tl.int32)
 
     n_blocks = tl.cdiv(n_elements, BLOCK_SIZE)
@@ -94,7 +101,7 @@ def histc_kernel(
 
     tl.atomic_add(
         out_ptr + bin_ids,
-        acc.to(out_ptr.dtype.element_ty),
+        acc,
         mask=valid_bins,
         sem="relaxed",
     )
@@ -136,13 +143,17 @@ def histc(inp, bins=100, min=0, max=0):
         out[0] = count
         return out
 
-    # Create output histogram tensor
-    out = torch.zeros(bins, dtype=inp.dtype, device=inp.device)
+    # Accumulate in an int32 buffer and narrow on the host afterwards: the
+    # device's native histc narrows its int32 counter with ACL's int->int8 cast
+    # (which rounds, e.g. 3279 -> -48), whereas a Triton ``.to(int8)`` wraps
+    # modulo 256 (3279 -> -49).  Returning ``out32.to(inp.dtype)`` reproduces
+    # the native result bit for bit for every output dtype.
+    out = torch.zeros(bins, dtype=torch.int32, device=inp.device)
 
     n_elements = inp.numel()
 
     if n_elements == 0:
-        return out
+        return out.to(inp.dtype)
 
     # Pick the block so that the launch still fills the vector cores: a block of
     # 8192 would compute a 4K-sample histogram on a single core, which is far
@@ -182,4 +193,6 @@ def histc(inp, bins=100, min=0, max=0):
             warmup=False,
         )
 
-    return out
+    if inp.dtype == torch.int32:
+        return out
+    return out.to(inp.dtype)

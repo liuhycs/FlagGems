@@ -285,6 +285,14 @@ def broadcast_group_kernel(
 
 def amin_(inp, dim=None, keepdim=False):
     logger.debug("GEMS_ASCEND AMIN_")
+    if inp.dtype is torch.bool:
+        # BiShengIR rejects the bool (int1) reduction kernels, so reduce the
+        # 8-bit view and write the 0/1 minimum back through the same storage.
+        # min over {0, 1} is identical for bool and uint8.
+        view = inp.view(torch.uint8)
+        amin_(view, dim=dim, keepdim=keepdim)
+        return inp
+
     ndim = inp.dim()
     numel = inp.numel()
     if numel == 0:
@@ -298,9 +306,9 @@ def amin_(inp, dim=None, keepdim=False):
         dims = sorted(set(d % ndim for d in dim))
     dims = sorted(set(dims))
 
-    if len(dims) == ndim or ndim == 0:
+    if len(dims) == ndim or len(dims) == 0 or ndim == 0:
         outer, red, inner = 1, numel, 1
-    else:
+    elif dims[-1] - dims[0] + 1 == len(dims):
         first, last = dims[0], dims[-1]
         outer = 1
         for a in range(0, first):
@@ -311,6 +319,17 @@ def amin_(inp, dim=None, keepdim=False):
         inner = 1
         for a in range(last + 1, ndim):
             inner *= inp.shape[a]
+    else:
+        # The contiguous kernels partition the tensor into a single
+        # outer x red x inner layout and can only reduce one contiguous run of
+        # axes.  Non-consecutive reductions (e.g. dim=[0, 2] on a 3-D tensor)
+        # fall back to the generic reduction and copy the broadcast result
+        # back in place.
+        from .amin import amin as _amin_out_of_place
+
+        result = _amin_out_of_place(inp, dim=dims, keepdim=True)
+        inp.copy_(result)
+        return inp
 
     dev = inp.device
     tl_dtype = _TL_DTYPE[inp.dtype]
