@@ -264,6 +264,7 @@ from .logdet import logdet
 from .lstm import lstm
 from .masked_scatter import masked_scatter, masked_scatter_
 from .max import max, max_dim
+from .max_pool2d import max_pool2d_with_indices
 from .max_pool2d_backward import max_pool2d_backward
 from .max_pool2d_with_indices_backward import max_pool2d_with_indices_backward
 from .median import median, median_dim, median_dim_values, median_out
@@ -638,6 +639,7 @@ __all__ = [
     "max",
     "max_dim",
     "max_pool2d_backward",
+    "max_pool2d_with_indices",
     "max_pool2d_with_indices_backward",
     "median",
     "median_dim",
