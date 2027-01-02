@@ -558,6 +558,7 @@ from .pad_sequence import pad_sequence
 from .pairwise_distance import pairwise_distance
 from .permute_copy import permute_copy
 from .pixel_unshuffle_out import pixel_unshuffle_out
+from .poisson import poisson
 from .polar import polar
 from .polygamma import polygamma, polygamma_, polygamma_out
 from .pow import (
@@ -1302,6 +1303,7 @@ __all__ = [
     "pairwise_distance",
     "permute_copy",
     "pixel_unshuffle_out",
+    "poisson",
     "polar",
     "polygamma",
     "polygamma_",
