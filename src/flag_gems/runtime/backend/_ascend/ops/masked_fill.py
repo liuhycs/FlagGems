@@ -19,6 +19,9 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.masked_fill import _scalar_payload
+from flag_gems.ops.masked_fill import masked_fill as _generic_masked_fill
+from flag_gems.ops.masked_fill import masked_fill_ as _generic_masked_fill_
 from flag_gems.utils import broadcastable_to, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
@@ -96,68 +99,68 @@ def masked_fill_kernel_self(
         tl.store(inp + offsets, result, mask=mask)
 
 
+def _fast_path_payload(inp, mask, value, *, inplace):
+    """Validate inputs for the Ascend kernel; return None to use the generic path."""
+    if inp.is_complex() or inp.dtype == torch.bool or inp.ndim == 0:
+        return None
+    if mask.dtype != torch.bool or mask.device != inp.device:
+        return None
+    if inp.is_conj() or inp.is_neg():
+        return None
+    if inplace:
+        if not broadcastable_to(mask.shape, inp.shape):
+            return None
+        if not inp.is_contiguous():
+            return None
+    if torch.is_tensor(value):
+        if value.ndim != 0 or value.is_complex() or value.dtype != inp.dtype:
+            return None
+        value = value.item()
+    elif not isinstance(value, (int, float)):
+        return None
+    # Checked scalar conversion (overflow, negative-to-unsigned, etc.) matches
+    # the generic implementation and ATen before any write.
+    payload, fp64_bits = _scalar_payload(value, inp.dtype)
+    if fp64_bits:
+        return None
+    return payload
+
+
 def masked_fill(inp, mask, value):
     logger.debug("GEMS_ASCEND MASKED_FILL")
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        # Value can be a tensor or a scalar
-        value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
+    payload = _fast_path_payload(inp, mask, value, inplace=False)
+    if payload is None:
+        # Complex dtypes, scalar tensors requiring checked conversion, lazy
+        # views and other edge cases need the generic implementation.
+        return _generic_masked_fill(inp, mask, value)
 
-    if inp.ndim == 0:
-        # inp is a single-value
-        return (
-            torch.tensor(value, dtype=inp.dtype, device=inp.device)
-            if mask.item()
-            else inp.clone()
-        )
-
+    # Functional masked_fill broadcast is mutual: the mask may expand the input.
+    out_shape = torch.broadcast_shapes(inp.shape, mask.shape)
+    if out_shape != inp.shape:
+        inp = inp.expand(out_shape)
     inp = inp.contiguous()
-    mask = mask.contiguous()
-    expand_mask = mask.expand(inp.shape)
+    expand_mask = mask.to(torch.int).expand(out_shape).contiguous()
     out = torch.empty_like(inp, dtype=inp.dtype, device=inp.device)
 
     N = inp.numel()
     if N == 0:
         return out
     grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
-    masked_fill_kernel[grid](inp, expand_mask.to(torch.int), value, out, N)
+    masked_fill_kernel[grid](inp, expand_mask, payload, out, N)
     return out
 
 
 def masked_fill_(inp, mask, value):
     logger.debug("GEMS_ASCEND MASKED_FILL_")
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        # Value can be a tensor or a scalar
-        value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
+    payload = _fast_path_payload(inp, mask, value, inplace=True)
+    if payload is None:
+        return _generic_masked_fill_(inp, mask, value)
 
-    if inp.ndim == 0:
-        # inp is a single-value
-        if mask.item():
-            inp[()] = value
-        return inp
-
-    inp = inp.contiguous()
-    mask = mask.contiguous()
-    expand_mask = mask.expand(inp.shape)
+    expand_mask = mask.to(torch.int).expand(inp.shape).contiguous()
 
     N = inp.numel()
     if N == 0:
         return inp
     grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
-    masked_fill_kernel_self[grid](inp, expand_mask.to(torch.int), value, N)
+    masked_fill_kernel_self[grid](inp, expand_mask, payload, N)
     return inp
