@@ -70,8 +70,35 @@ def _left_shift_kernel_for(self, other):
     return bitwise_left_shift_scalar_tensor_kernel
 
 
+def _widen_8bit(self, other):
+    """On Ascend, 8-bit pointwise kernels with broadcast operands overflow the
+    unified buffer at the default tile size; evaluate in int16 and cast back.
+    Returns the widened operands plus a converter, or None when not applicable.
+    """
+    import flag_gems.runtime as _rt
+
+    if getattr(_rt.device, "vendor_name", None) != "ascend":
+        return None
+    if not isinstance(self, torch.Tensor) or not isinstance(other, torch.Tensor):
+        return None
+    if self.element_size() != 1 or other.element_size() != 1:
+        return None
+    if tuple(self.shape) == tuple(other.shape):
+        return None
+    return self.to(torch.int16), other.to(torch.int16)
+
+
 def bitwise_left_shift(self, other, *, out=None):
     logger.debug("GEMS BITWISE_LEFT_SHIFT")
+    widened = _widen_8bit(self, other)
+    if widened is not None:
+        a, b = widened
+        res16 = bitwise_left_shift_kernel(a, b)
+        res = res16.to(self.dtype)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
     kernel = _left_shift_kernel_for(self, other)
     if out is None:
         return kernel(self, other)
@@ -81,5 +108,11 @@ def bitwise_left_shift(self, other, *, out=None):
 
 def bitwise_left_shift_(self, other):
     logger.debug("GEMS BITWISE_LEFT_SHIFT_")
+    widened = _widen_8bit(self, other)
+    if widened is not None:
+        a, b = widened
+        res = bitwise_left_shift_kernel(a, b).to(self.dtype)
+        self.copy_(res)
+        return self
     kernel = _left_shift_kernel_for(self, other)
     return kernel(self, other, out0=self)
