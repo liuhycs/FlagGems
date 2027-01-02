@@ -726,3 +726,33 @@ def _upsample_nearest_exact3d_backward(
         scales_w,
         None,
     )
+
+
+def _upsample_nearest_exact3d_backward_grad_input(
+    grad_output,
+    output_size,
+    input_size,
+    scales_d=None,
+    scales_h=None,
+    scales_w=None,
+    *,
+    grad_input,
+):
+    """Out variant of ``_upsample_nearest_exact3d_backward``.
+
+    The generic module ships a separate (much slower) implementation for this
+    overload; the allocating implementation already accepts a destination, so
+    reuse it here and keep the caller's tensor identity.
+    """
+    logger.debug("GEMS_ASCEND _UPSAMPLE_NEAREST_EXACT3D_BACKWARD_GRAD_INPUT")
+    if not isinstance(grad_input, torch.Tensor):
+        raise TypeError("grad_input must be a Tensor")
+    return _impl(
+        grad_output,
+        output_size,
+        input_size,
+        scales_d,
+        scales_h,
+        scales_w,
+        grad_input,
+    )
