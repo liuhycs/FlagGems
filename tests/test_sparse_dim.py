@@ -193,8 +193,12 @@ def test_sparse_dim_dispatch_sentinel():
         hits.append(str(self.layout))
         return flag_gems.sparse_dim(self)
 
+    # A PrivateUse1 backend (npu / gcu / musa / ...) dispatches on
+    # PrivateUse1 / Sparse<backend> / SparseCsr<backend> instead of the
+    # CUDA-named keys, so derive the three keys from the active backend.
+    backend = flag_gems.backend_info.dispatch_key
     lib = torch.library.Library("aten", "IMPL")
-    for key in ("CUDA", "SparseCUDA", "SparseCsrCUDA"):
+    for key in (backend, f"Sparse{backend}", f"SparseCsr{backend}"):
         lib.impl("sparse_dim", sentinel, key)
 
     dev = flag_gems.device
@@ -247,8 +251,9 @@ def test_sparse_dim_coexistence():
     # both route correctly and never recurse into each other.
     dense_dim = _resolve_dense_dim()
 
+    backend = flag_gems.backend_info.dispatch_key
     lib = torch.library.Library("aten", "IMPL")
-    for key in ("CUDA", "SparseCUDA", "SparseCsrCUDA"):
+    for key in (backend, f"Sparse{backend}", f"SparseCsr{backend}"):
         lib.impl("sparse_dim", flag_gems.sparse_dim, key)
         lib.impl("dense_dim", dense_dim, key)
 

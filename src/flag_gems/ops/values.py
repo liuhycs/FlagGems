@@ -26,13 +26,52 @@ logger = logging.getLogger(__name__)
 # NotImplementedError naming the backend key the tensor dispatched on
 # ('SparseCsrCUDA' for all four sparse compressed layouts, 'CUDA' for
 # strided), so the guard below reproduces exactly that.
-_NON_COO_BACKEND_NAME = {
-    torch.strided: {"cuda": "CUDA", "cpu": "CPU"},
-    torch.sparse_csr: {"cuda": "SparseCsrCUDA", "cpu": "SparseCsrCPU"},
-    torch.sparse_csc: {"cuda": "SparseCsrCUDA", "cpu": "SparseCsrCPU"},
-    torch.sparse_bsr: {"cuda": "SparseCsrCUDA", "cpu": "SparseCsrCPU"},
-    torch.sparse_bsc: {"cuda": "SparseCsrCUDA", "cpu": "SparseCsrCPU"},
+#
+# On a PrivateUse1 backend (Ascend npu, ...) the dispatcher spells the keys
+# differently: the device type is 'npu', whose PrivateUse1 key is reported as
+# 'CPU' by the ATen dispatcher for a *strided* tensor, and the sparse
+# compressed keys keep the registered backend name lower case
+# ('SparseCsrnpu' on Ascend). Resolve the key names from the actual device's
+# dispatch keyset so every backend mirrors what native raises.
+_NON_COO_LAYOUT_BACKEND_SUFFIX = {
+    torch.strided: "",
+    torch.sparse_csr: "SparseCsr",
+    torch.sparse_csc: "SparseCsr",
+    torch.sparse_bsr: "SparseCsr",
+    torch.sparse_bsc: "SparseCsr",
 }
+
+
+def _dispatch_backend_name(tensor: torch.Tensor) -> str:
+    """Return the backend key name the native dispatcher prints for ``tensor``.
+
+    Mirrors ``c10::DispatchKey`` printing: built-in backends use upper-case
+    acronyms ('CUDA', 'SparseCsrCUDA', 'CPU'), while a PrivateUse1 backend
+    keeps the registered backend name verbatim ('SparseCsrnpu' on Ascend).
+    A strided PrivateUse1 tensor reports 'CPU' for the aten::_values operator
+    because ATen has no PrivateUse1 kernel and the dispatcher falls back to
+    the (CPU-only) backend-select path.
+    """
+    layout = tensor.layout
+    device_type = str(tensor.device.type)
+    privateuse1 = torch._C._get_privateuse1_backend_name()
+    is_privateuse1 = device_type == privateuse1
+    if layout == torch.strided:
+        if device_type == "cuda":
+            return "CUDA"
+        if device_type == "cpu":
+            return "CPU"
+        # torch_npu maps its PrivateUse1 dispatch key to the 'CPU' name in
+        # the "Could not run ... backend" text; other PrivateUse1 vendors
+        # report their own key name.
+        return "CPU" if is_privateuse1 else device_type.upper()
+    if layout in _NON_COO_LAYOUT_BACKEND_SUFFIX:
+        if device_type == "cuda":
+            return "SparseCsrCUDA"
+        if device_type == "cpu":
+            return "SparseCsrCPU"
+        return "SparseCsr" + (device_type if is_privateuse1 else device_type.upper())
+    return "Sparse"
 
 
 def _values(self: torch.Tensor) -> torch.Tensor:
@@ -61,12 +100,7 @@ def _values(self: torch.Tensor) -> torch.Tensor:
     logger.debug("GEMS _VALUES")
 
     if self.layout != torch.sparse_coo:
-        backend_names = _NON_COO_BACKEND_NAME.get(self.layout)
-        if backend_names is None:
-            # Unknown layout: fall back to the sparse backend key spelling
-            # (native would likewise report a sparse backend key).
-            backend_names = {"cuda": "SparseCUDA", "cpu": "SparseCPU"}
-        backend = backend_names.get(self.device.type, "Sparse")
+        backend = _dispatch_backend_name(self)
         raise NotImplementedError(
             "Could not run 'aten::_values' with arguments from the "
             f"'{backend}' backend. This could be because the operator "

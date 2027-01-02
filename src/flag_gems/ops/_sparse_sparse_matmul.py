@@ -251,19 +251,30 @@ def _sparse_sparse_matmul(self, other):
     MN = M * N
     acc_dtype = torch.float64 if dt == torch.float64 else torch.float32
 
-    # ---- CSR grouping of B (histogram -> scan -> scatter); bcnt doubles as
-    # the scatter cursor and self-zeroes, so no separate cursor is needed ----
+    # ---- CSR grouping of B (histogram -> scan -> scatter) ----
+    # ``b`` is coalesced, so its COO entries are already sorted row-major:
+    # ``bcol`` holds each row's columns contiguously, in order, and
+    # ``bval`` matches it -- exactly the CSR (col_indices, values) layout.
+    # The scatter step only reorders entries within each row, and on Ascend
+    # a vector ``tl.atomic_add`` on a repeated address (one row owning many
+    # entries in a single program) does not return distinct old values, so
+    # the cursor-based scatter corrupts the grouping. Reuse the coalesced
+    # buffers directly unless either is non-contiguous.
     bcnt = torch.zeros(K, dtype=torch.int32, device=dev)
     if nnzB > 0:
         _sspm_hist[(triton.cdiv(nnzB, 1024),)](brow, bcnt, nnzB, BLOCK=1024)
     bptr = torch.empty(K + 1, dtype=torch.int32, device=dev)
     _sspm_scan[(1,)](bcnt, bptr, K, BLOCK=1024)
-    bcol_csr = torch.empty(nnzB, dtype=torch.int64, device=dev)
-    bval_csr = torch.empty(nnzB, dtype=dt, device=dev)
-    if nnzB > 0:
-        _sspm_scatter[(triton.cdiv(nnzB, 1024),)](
-            brow, bcol, bval, bcnt, bptr, bcol_csr, bval_csr, nnzB, BLOCK=1024
-        )
+    if bcol.is_contiguous() and bval.is_contiguous():
+        bcol_csr = bcol
+        bval_csr = bval
+    else:
+        bcol_csr = torch.empty(nnzB, dtype=torch.int64, device=dev)
+        bval_csr = torch.empty(nnzB, dtype=dt, device=dev)
+        if nnzB > 0:
+            _sspm_scatter[(triton.cdiv(nnzB, 1024),)](
+                brow, bcol, bval, bcnt, bptr, bcol_csr, bval_csr, nnzB, BLOCK=1024
+            )
 
     # ---- accumulate products into dense (M x N) count/value buffers ----
     # NOTE (documented per the review): the scratch is dense over M*N — two

@@ -62,7 +62,14 @@ def sparse_dim(self: torch.Tensor) -> int:
         # NestedTensorCPU for CPU tensors). Reproduce the dispatcher's
         # message; only its build-independent prefix is emitted, since the
         # native message appends the full registered-backend list.
-        backend = "NestedTensor" + str(self.device.type).upper()
+        # The dispatch key is 'NestedTensor' + the *registered* backend name:
+        # built-in backends register in upper case ('NestedTensorCUDA'), while
+        # a PrivateUse1 backend keeps its own name ('NestedTensornpu').
+        device_type = str(self.device.type)
+        if device_type == torch._C._get_privateuse1_backend_name():
+            backend = "NestedTensor" + device_type
+        else:
+            backend = "NestedTensor" + device_type.upper()
         raise NotImplementedError(
             "Could not run 'aten::sparse_dim' with arguments from the "
             f"'{backend}' backend. This could be because the operator doesn't "

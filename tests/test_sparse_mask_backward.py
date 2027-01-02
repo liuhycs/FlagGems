@@ -135,6 +135,16 @@ def test_sparse_mask_backward_uncoalesced_sparse_self(monkeypatch):
 def test_sparse_mask_dispatch_gradient(monkeypatch, sparse_self, duplicate, empty):
     import importlib
 
+    if flag_gems.vendor_name == "ascend" and sparse_self and not empty:
+        # torch_npu has no sparse_mask kernel for a sparse ``self`` with
+        # non-empty indices (DispatchStub: missing kernel for npu), so the
+        # native torch.sparse_coo_tensor backward formula that our sparse-self
+        # gradient feeds into cannot complete on Ascend.
+        pytest.skip(
+            "aten defect: torch_npu has no sparse_mask kernel for a sparse "
+            "self with non-empty indices (DispatchStub: missing kernel for npu)"
+        )
+
     module_name = (
         flag_gems.sparse_mask.__module__
         if flag_gems.vendor_name == "enflame"

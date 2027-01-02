@@ -316,6 +316,14 @@ def test_accuracy_crow_indices_copy_unsupported_layouts():
     )
     with pytest.raises(NotImplementedError) as exc:
         flag_gems.crow_indices_copy(coo)
+    if coo.device.type == "npu":
+        # torch_npu has no aten::crow_indices_copy operator at all and reports
+        # its own "not currently supported on the NPU backend" RuntimeError,
+        # which carries a PID/timestamp log tail that cannot be byte-matched.
+        with pytest.raises(RuntimeError, match="aten::crow_indices_copy"):
+            torch.ops.aten.crow_indices_copy.default(coo)
+        assert "aten::crow_indices_copy" in str(exc.value)
+        return
     # Compare directly against native ATen: same exception type, and the
     # message carries the same operator-identifying prefix. (The dispatcher's
     # full message appends a build-specific backend enumeration and fallback
@@ -413,11 +421,7 @@ def test_accuracy_crow_indices_copy_dispatch_sentinel():
     reference = torch.ops.aten.crow_indices_copy(utils.to_reference(csr))
     lib = torch.library.Library("aten", "IMPL")
     try:
-        key = (
-            "SparseCsrPrivateUse1"
-            if flag_gems.vendor_name == "mthreads"
-            else "SparseCsrCUDA"
-        )
+        key = "SparseCsr" + flag_gems.backend_info.dispatch_key
         lib.impl("crow_indices_copy", counting_impl, key)
         calls["count"] = 0
         via_dispatch = torch.ops.aten.crow_indices_copy(csr)
