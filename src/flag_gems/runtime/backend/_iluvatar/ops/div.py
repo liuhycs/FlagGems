@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.div import div_mode_ as _generic_div_mode_
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 # TODO: Check if this logger instantiation is good
@@ -67,6 +68,17 @@ def true_divide_(A, B):
         return true_div_func_tensor_scalar(A, B, out0=A)
 
 
+@triton.jit
+def _div_rn_as(x, y):
+    # corex libdevice div_rn only has fp32/fp64 overloads; cast both operands
+    # to a common float type so mixed fp/int tensor pairs do not fail with a
+    # KeyError for (float32, int32).
+    dtype: tl.constexpr = (
+        tl.float64 if x.dtype == tl.float64 or y.dtype == tl.float64 else tl.float32
+    )
+    return div_rn(x.to(dtype), y.to(dtype))
+
+
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def trunc_div_func(x, y):
@@ -74,7 +86,7 @@ def trunc_div_func(x, y):
     # trunc_divide semantics.  div_rz (RTZ) and Triton's default f32 `/`
     # (fdiv.approx) both give wrong results when the exact quotient falls
     # just below an integer boundary.
-    return trunc(div_rn(x, y))
+    return trunc(_div_rn_as(x, y))
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
@@ -113,10 +125,17 @@ def trunc_divide(A, B):
     # Integer types: use dedicated int kernels (Triton // is C-style truncation)
     if isinstance(A, torch.Tensor) and not A.is_floating_point():
         if isinstance(B, torch.Tensor):
+            if B.is_floating_point():
+                # Mixed int tensor / float tensor promotes to a float result;
+                # the integer kernel would truncate the float operand first.
+                return trunc_div_func(A, B)
             return trunc_div_int_func(A, B)
         else:
             return trunc_div_int_func_tensor_scalar(A, B)
     if isinstance(B, torch.Tensor) and not B.is_floating_point():
+        if isinstance(A, torch.Tensor):
+            # Mixed float tensor / int tensor promotes to a float result.
+            return trunc_div_func(A, B)
         return trunc_div_int_func_scalar_tensor(A, B)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return trunc_div_func(A, B)
@@ -271,6 +290,18 @@ def div_mode(A, B, rounding_mode=None):
 
 
 def div_mode_(A, B, rounding_mode=None):
+    # The in-place kernels here write straight into A's storage and cannot
+    # reject a floating result for an integer destination (or a wider result
+    # for a narrower one) the way ATen does. Delegate those cases to the
+    # generic implementation, which validates the output cast first.
+    if not torch.can_cast(
+        torch.promote_types(
+            A.dtype,
+            B.dtype if isinstance(B, torch.Tensor) else torch.get_default_dtype(),
+        ),
+        A.dtype,
+    ):
+        return _generic_div_mode_(A, B, rounding_mode)
     if rounding_mode is None:
         return true_divide_(A, B)
     elif rounding_mode == "trunc":
