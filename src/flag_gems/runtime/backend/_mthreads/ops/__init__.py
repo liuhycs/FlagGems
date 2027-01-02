@@ -272,6 +272,10 @@ from .mish import mish
 from .mish_ import mish_
 from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mode import mode
+from .moe_align_block_size import (  # noqa: F401
+    moe_align_block_size,
+    moe_align_block_size_triton,
+)
 from .msort_out import msort_out
 from .mul import mul, mul_
 from .multiply_ import multiply_
@@ -649,6 +653,8 @@ __all__ = [
     "mish_",
     "mixed_dtypes_linear",
     "mode",
+    "moe_align_block_size",
+    "moe_align_block_size_triton",
     "msort_out",
     "mul",
     "mul_",
