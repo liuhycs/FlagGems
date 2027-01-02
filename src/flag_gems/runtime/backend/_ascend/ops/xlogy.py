@@ -15,9 +15,11 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime.backend._ascend.ops.pow import _log2_f32, _two_prod_f32
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import CodeGenConfig
 
@@ -28,7 +30,7 @@ logger = logging.getLogger(__name__)
 # closes the gap with the native implementation.  2048-element tiles still fit
 # the device's on-chip buffer for one- and two-input kernels.
 _OP_CODEGEN_CONFIG = CodeGenConfig(
-    max_tile_size=4096,
+    max_tile_size=1024,
     max_grid_size=(1024, 1, 1),
     max_num_warps_per_cta=32,
     prefer_block_pointer=False,
@@ -39,7 +41,27 @@ _OP_CODEGEN_CONFIG = CodeGenConfig(
 
 
 @triton.jit
-def _xlogy_compute(x, y):
+def _xlogy_ln_f32(y):
+    """Natural log of positive y as a double-float (hi, lo)."""
+    l2h, l2l = _log2_f32(y)
+    lnh, lnl = _two_prod_f32(l2h, 0.6931471824645996)
+    lnl = lnl + l2h * -1.904654299957768e-09 + l2l * 0.6931471824645996
+    hi = lnh + lnl
+    return hi, lnl - (hi - lnh)
+
+
+@triton.jit
+def _xlogy_next_f16(h, UP: tl.constexpr):
+    b = h.to(tl.int16, bitcast=True).to(tl.int32)
+    neg = b < 0
+    mag = tl.where(neg, b & 0x7FFF, b)
+    mag = tl.where(neg, mag - 1, mag + 1) if UP else tl.where(neg, mag + 1, mag - 1)
+    nb = tl.where(neg, mag | -0x8000, mag)
+    return nb.to(tl.int16)
+
+
+@triton.jit
+def _xlogy_compute(x, y, ACC_FP16: tl.constexpr):
     # Follows PyTorch aten semantics (in this precedence):
     #   NaN if y is NaN; 0 if x == 0; otherwise x * log(y)
     x_f32 = x.to(tl.float32)
@@ -47,7 +69,70 @@ def _xlogy_compute(x, y):
     y_is_nan = y_f32 != y_f32
     prod = x_f32 * tl.log(y_f32)
     res = tl.where(x_f32 == 0.0, 0.0, prod)
-    return tl.where(y_is_nan, float("nan"), res)
+    res = tl.where(y_is_nan, float("nan"), res)
+    if ACC_FP16:
+        # fp16 results near the overflow boundary can fall on an fp32 midpoint
+        # between two fp16 values, where the fp32 product rounds to the fee
+        # and the subsequent fp16 cast picks the wrong neighbor.  Recompute the
+        # product as a double-float (hi, lo) and nudge the midpoint ties using
+        # the residual.
+        y_ok = (y_f32 > 0.0) & (y_f32 < float("inf"))
+        lh, ll = _xlogy_ln_f32(tl.where(y_ok, y_f32, 1.0))
+        p, e = _two_prod_f32(x_f32, lh)
+        e = e + x_f32 * ll
+        hi = p + e
+        lo = e - (hi - p)
+        # Only finite nonzero x with positive finite y take the two-part path;
+        # inf/0/NaN operands keep the plain product (two_prod(inf, 0) -> NaN).
+        active = (
+            y_ok
+            & (x_f32 != 0.0)
+            & (x_f32 != float("inf"))
+            & (x_f32 != float("-inf"))
+            & (~y_is_nan)
+        )
+        hi = tl.where(active, hi, res)
+        lo = tl.where(active, lo, 0.0)
+        h = hi.to(tl.float16)
+        h32 = h.to(tl.float32)
+        up = _xlogy_next_f16(h, True).to(tl.float16, bitcast=True).to(tl.float32)
+        dn = _xlogy_next_f16(h, False).to(tl.float16, bitcast=True).to(tl.float32)
+        diff = hi - h32
+        up_tie = (diff == 0.5 * (up - h32)) & (lo > 0.0)
+        dn_tie = (diff == 0.5 * (dn - h32)) & (lo < 0.0)
+        h_final = tl.where(up_tie, up, tl.where(dn_tie, dn, h32))
+        # fp16 overflows to +-inf at 65520 (halfway between 65504 and 65536);
+        # the fp32 product can round an exact value just below that threshold
+        # to 65520 and then overflow, so back it off when the exact product is
+        # strictly inside the finite range.
+        F16_MAX = 65504.0
+        F16_OVF = 65520.0
+        abs_hi = tl.abs(hi)
+        inside = (abs_hi < F16_OVF) | (
+            (abs_hi == F16_OVF) & (lo != 0.0) & (lo * hi < 0.0)
+        )
+        over = (tl.abs(h32) == float("inf")) & inside
+        signed_max = tl.where(hi < 0.0, -F16_MAX, F16_MAX)
+        h_final = tl.where(over, signed_max, h_final)
+        h_final = tl.where(
+            (h32 != h32) | ((tl.abs(h32) == float("inf")) & (~over)), h32, h_final
+        )
+        # h_final is an exact fp16 value held in fp32, so the store cast
+        # cannot round it again; both branches keep the fp32 return type.
+        return h_final
+    return res
+
+
+# The accurate fp16 path keeps many double-float vectors live at once: a
+# 1024-element tile overflows the unified buffer on a broadcast input, so it
+# gets a smaller tile budget than the plain streaming kernels.
+_FP16_CODEGEN_CONFIG = CodeGenConfig(
+    max_tile_size=256,
+    max_grid_size=(1024, 1, 1),
+    max_num_warps_per_cta=32,
+    prefer_block_pointer=False,
+    prefer_1d_tile=int(triton.__version__[0]) < 3,
+)
 
 
 @pointwise_dynamic(
@@ -57,7 +142,7 @@ def _xlogy_compute(x, y):
 )
 @triton.jit
 def xlogy_func(x, y):
-    return _xlogy_compute(x, y)
+    return _xlogy_compute(x, y, False)
 
 
 @pointwise_dynamic(
@@ -67,7 +152,7 @@ def xlogy_func(x, y):
 )
 @triton.jit
 def xlogy_func_tensor_scalar(x, y):
-    return _xlogy_compute(x, y)
+    return _xlogy_compute(x, y, False)
 
 
 @pointwise_dynamic(
@@ -77,37 +162,83 @@ def xlogy_func_tensor_scalar(x, y):
 )
 @triton.jit
 def xlogy_func_scalar_tensor(x, y):
-    return _xlogy_compute(x, y)
+    return _xlogy_compute(x, y, False)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True],
+    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
+    config=_FP16_CODEGEN_CONFIG,
+)
+@triton.jit
+def xlogy_func_fp16(x, y):
+    return _xlogy_compute(x, y, True)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False],
+    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
+    config=_FP16_CODEGEN_CONFIG,
+)
+@triton.jit
+def xlogy_func_tensor_scalar_fp16(x, y):
+    return _xlogy_compute(x, y, True)
+
+
+@pointwise_dynamic(
+    is_tensor=[False, True],
+    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
+    config=_FP16_CODEGEN_CONFIG,
+)
+@triton.jit
+def xlogy_func_scalar_tensor_fp16(x, y):
+    return _xlogy_compute(x, y, True)
+
+
+def _fp16_kernel(kernel, fp16_kernel, self):
+    if isinstance(self, torch.Tensor) and self.dtype == torch.float16:
+        return fp16_kernel
+    return kernel
 
 
 def xlogy(self, other):
     logger.debug("GEMS_ASCEND XLOGY")
-    return xlogy_func(self, other)
+    kernel = _fp16_kernel(xlogy_func, xlogy_func_fp16, self)
+    return kernel(self, other)
 
 
 def xlogy_out(self, other, out):
     logger.debug("GEMS XLOGY_OUT")
-    xlogy_func(self, other, out0=out)
+    kernel = _fp16_kernel(xlogy_func, xlogy_func_fp16, self)
+    kernel(self, other, out0=out)
     return out
 
 
 def xlogy_tensor_scalar(self, other):
     logger.debug("GEMS XLOGY_TENSOR_SCALAR")
-    return xlogy_func_tensor_scalar(self, other)
+    kernel = _fp16_kernel(xlogy_func_tensor_scalar, xlogy_func_tensor_scalar_fp16, self)
+    return kernel(self, other)
 
 
 def xlogy_tensor_scalar_out(self, other, out):
     logger.debug("GEMS XLOGY_TENSOR_SCALAR_OUT")
-    xlogy_func_tensor_scalar(self, other, out0=out)
+    kernel = _fp16_kernel(xlogy_func_tensor_scalar, xlogy_func_tensor_scalar_fp16, self)
+    kernel(self, other, out0=out)
     return out
 
 
 def xlogy_scalar_tensor(self, other):
     logger.debug("GEMS XLOGY_SCALAR_TENSOR")
-    return xlogy_func_scalar_tensor(self, other)
+    kernel = _fp16_kernel(
+        xlogy_func_scalar_tensor, xlogy_func_scalar_tensor_fp16, other
+    )
+    return kernel(self, other)
 
 
 def xlogy_scalar_tensor_out(self, other, out):
     logger.debug("GEMS XLOGY_SCALAR_TENSOR_OUT")
-    xlogy_func_scalar_tensor(self, other, out0=out)
+    kernel = _fp16_kernel(
+        xlogy_func_scalar_tensor, xlogy_func_scalar_tensor_fp16, other
+    )
+    kernel(self, other, out0=out)
     return out
