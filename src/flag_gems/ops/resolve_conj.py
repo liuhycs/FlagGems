@@ -150,6 +150,29 @@ def resolve_conj_kernel_large_2d(
         tl.store(output_ptr + output_base_offsets + 1, imag, mask=mask)
 
 
+@triton.jit
+def resolve_conj_kernel_interleaved(
+    x_ptr,  # float32/float64 view of the complex input (interleaved real/imag)
+    output_ptr,  # float32/float64 view of the complex output (interleaved)
+    n_elements,  # total number of scalar elements (2 * number of complex values)
+    NEGATE: tl.constexpr,  # conjugate: negate the odd (imaginary) lanes
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Resolve a dense complex tensor in place of separate real/imag buffers.
+
+    Reads and writes the interleaved real/imag layout in a single coalesced
+    pass instead of materialising separate real and imaginary copies.
+    """
+    pid = tl.program_id(axis=0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    value = tl.load(x_ptr + offsets, mask=mask)
+    if NEGATE:
+        is_imaginary = (offsets & 1) == 1
+        value = tl.where(is_imaginary, -value, value)
+    tl.store(output_ptr + offsets, value, mask=mask)
+
+
 def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
     """
     resolve_conj function implemented with Triton, supporting arbitrary shapes
@@ -182,6 +205,26 @@ def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
     output = torch.empty_like(x, memory_format=torch.contiguous_format)
 
     if x.dtype in (torch.complex64, torch.complex128):
+        real_dtype = torch.float32 if x.dtype == torch.complex64 else torch.float64
+        n_elements_total = x.numel()
+        # The interleaved kernel reads/writes the dense real/imag pairs in one
+        # coalesced pass: no separate real/imag staging buffers. It requires a
+        # dense input whose last axis has unit stride (so view(real_dtype) works).
+        if x.ndim > 0 and x.is_contiguous() and n_elements_total > 0:
+            x_float = x.view(real_dtype)
+            output_view = output.view(real_dtype)
+            n_scalars = x_float.numel()
+            BLOCK_SIZE = 1024 if n_elements_total > 1000000 else 256
+            grid = (triton.cdiv(n_scalars, BLOCK_SIZE),)
+            resolve_conj_kernel_interleaved[grid](
+                x_float,
+                output_view,
+                n_scalars,
+                is_conj,
+                BLOCK_SIZE,
+            )
+            return output
+
         # Access real/imag parts by reinterpreting the underlying storage as
         # the matching float dtype via view(). The caller passes a tensor whose
         # lazy conjugate bit is already cleared (A.conj() is a bit toggle on a
@@ -192,7 +235,6 @@ def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
         # even/odd elements and make each slice contiguous; passing the
         # stride-2 views directly would make the kernel read the interleaved
         # lane next to each real value.
-        real_dtype = torch.float32 if x.dtype == torch.complex64 else torch.float64
         x_contig = x.contiguous()
         x_float = x_contig.view(real_dtype)  # [..., 2*N] interleaved layout
         x_real = x_float[..., 0::2].contiguous()  # even indices = real parts
@@ -201,7 +243,6 @@ def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
         # Output still uses view() to convert to a float pointer (only for
         # kernel storage, no change to the output structure).
         output_view = output.view(real_dtype)
-        n_elements_total = x.numel()
         BLOCK_SIZE = 1024 if n_elements_total > 1000000 else 256
         grid = (triton.cdiv(n_elements_total, BLOCK_SIZE),)
         resolve_conj_kernel_1d[grid](
