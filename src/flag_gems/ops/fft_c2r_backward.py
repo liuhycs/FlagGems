@@ -46,10 +46,13 @@ reused, so the ``backward`` value is produced by this module alone.
 """
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
+
+from flag_gems.ops import fft_reg
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +211,27 @@ def _next_pow2(v):
     return 1 << (v - 1).bit_length()
 
 
+def _reg_rfft_doubled(x: torch.Tensor, out_len: int, norm: int, dbl: int):
+    """Pure-Triton onesided rfft + ATen doubling via the register FFT.
+
+    Returns the complex result with shape ``x.shape[:-1] + (out_len//2+1,)``
+    or ``None`` when the register kernel does not apply (non-power-of-two
+    length or float64 input).
+    """
+    n = x.shape[-1]
+    if x.dtype != torch.float32 or not fft_reg.is_power_of_two(n):
+        return None
+    if n > fft_reg.MAX_REG_FFT:
+        return None
+    if norm == 0:
+        scale = 1.0
+    elif norm == 1:
+        scale = 1.0 / math.sqrt(n)
+    else:
+        scale = 1.0 / n
+    return fft_reg.run_r2c(x, True, scale, double_bins=dbl)
+
+
 def fft_c2r_backward(grad_output, dim, normalization):
     """Compute the input gradient of ``aten::_fft_c2r`` with Triton.
 
@@ -268,11 +292,15 @@ def fft_c2r_backward(grad_output, dim, normalization):
         shape_out[d] = K
         return torch.empty(shape_out, dtype=cplx, device=x.device)
 
+    double_length = N - K
+    if d == ndim - 1 and x.is_contiguous():
+        reg = _reg_rfft_doubled(x, K, norm, double_length + 1)
+        if reg is not None:
+            return reg
+
     shape_out = list(x.shape)
     shape_out[d] = K
     out_f = torch.empty(shape_out + [2], dtype=fdt, device=x.device)
-
-    double_length = N - K
 
     blk_j = max(16, min(128, _next_pow2(n)))
     blk_k = max(8, min(16, 256 // blk_j))

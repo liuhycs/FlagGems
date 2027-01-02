@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops import fft_reg
+
 logger = logging.getLogger(__name__)
 
 
@@ -121,6 +123,12 @@ def _run_c2c_ifft_lastdim(x: torch.Tensor) -> torch.Tensor:
     fdt = torch.float64 if is_f64 else torch.float32
     if x.numel() == 0:
         return torch.empty_like(x)
+    if (
+        x.dtype == torch.complex64
+        and fft_reg.is_power_of_two(N)
+        and N <= fft_reg.MAX_REG_FFT
+    ):
+        return fft_reg.run_c2c(x, True, 1.0)
 
     x_f = torch.view_as_real(x.contiguous()).contiguous()
     out_f = torch.empty(list(x.shape) + [2], dtype=fdt, device=x.device)
@@ -147,6 +155,12 @@ def _run_c2r_lastdim(x: torch.Tensor, last_dim_size: int, scale: float) -> torch
     out_shape = list(x.shape[:-1]) + [last_dim_size]
     if x.numel() == 0 or last_dim_size == 0:
         return torch.empty(out_shape, dtype=out_dt, device=x.device)
+    if (
+        x.dtype == torch.complex64
+        and fft_reg.is_power_of_two(last_dim_size)
+        and last_dim_size <= fft_reg.MAX_REG_FFT
+    ):
+        return fft_reg.run_c2r(x, last_dim_size, scale)
 
     x_f = torch.view_as_real(x.contiguous()).contiguous()
     out = torch.empty(out_shape, dtype=out_dt, device=x.device)
@@ -193,9 +207,10 @@ def _fft_c2r(
     if len(dims) == 0:
         return self.real.contiguous()
 
+    m_out = int(last_dim_size)
+
     real_dim = dims[-1]
     cplx_dims = dims[:-1]
-    m_out = int(last_dim_size)
 
     n_total = m_out
     for d in cplx_dims:
