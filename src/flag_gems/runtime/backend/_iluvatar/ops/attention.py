@@ -19,11 +19,19 @@ Optimizations over the generic FlagGems attention kernel:
   1. Split-K flash-decoding path for decode shapes (Q_CTX == 1):
      Partitions KV across SPLIT_K thread blocks, each computing a partial
      softmax.  A lightweight reduction kernel merges partial results.
-  2. Small-seq tile selection: BLOCK_M=16/32 for Q_CTX <= 512 to reduce
+  2. Aligned prefill fast path (`_attn_fwd_prefill_split`) for fp16/bf16,
+     power-of-two head dims (64/128) and tile-aligned sequence lengths:
+       - the inner loop is completely unmasked (no kv_load_mask / where);
+       - the QK dot's head-dim reduction is split into two half-width
+         (<= 64) dots, which roughly doubles QK throughput on BI-V150
+         where a single 128-wide reduction dot regresses;
+       - the grid puts q-tiles fastest for non-causal shapes (better L2
+         reuse of K/V across q-tiles of the same head) and heads fastest
+         for causal shapes (better load balance of triangular work).
+  3. Small-seq tile selection: BLOCK_M=16/32 for Q_CTX <= 512 to reduce
      padding waste (generic uses 64/128, wasting 75%+ on Sq=400).
-  3. allow_tf32=True on tl.dot for head_dim=128 shapes — ~2x FMA throughput
-     on iluvatar MR-series TF32 tensor cores.
-  4. Tuned autotuning configs targeting the regression shapes.
+  4. General masked fallback kernel (`_attn_fwd_prefill`) for non-aligned
+     sequences, non-power-of-two head dims, fp32 and attention masks.
 
 The backward pass delegates to the generic kernel (unchanged).
 """
@@ -155,6 +163,155 @@ _ATTN_PREFILL_CONFIGS = [
 ]
 
 
+@triton.jit
+def _attn_fwd_prefill_split(
+    Q,
+    K,
+    V,
+    sm_scale,
+    M,
+    Out,
+    stride_q_batch,
+    stride_q_head,
+    stride_q_seqlen,
+    stride_q_headsize,
+    stride_k_batch,
+    stride_k_head,
+    stride_k_seqlen,
+    stride_k_headsize,
+    stride_v_batch,
+    stride_v_head,
+    stride_v_seqlen,
+    stride_v_headsize,
+    stride_o_batch,
+    stride_o_head,
+    stride_o_seqlen,
+    stride_o_headsize,
+    Z,
+    q_head_num,
+    kv_head_num,
+    GROUP_HEAD: tl.constexpr,
+    Q_CTX,
+    KV_CTX,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    IS_CAUSAL: tl.constexpr,
+    SWAP_GRID: tl.constexpr,
+):
+    """Aligned fast path for the prefill kernel.
+
+    Requires:
+      * HEAD_DIM power-of-two (64 or 128), matching the actual head size;
+      * Q_CTX % BLOCK_M == 0 and KV_CTX % BLOCK_N == 0;
+      * no attention mask, fp16/bf16 inputs.
+
+    Two wins over the masked generic loop on this backend:
+      1. The inner loop is entirely unmasked (no kv_load_mask, no where).
+      2. The QK dot's reduction dimension (HEAD_DIM) is split into two
+         half-width dots.  On BI-V150 a 128-wide reduction dot runs at about
+         half the throughput of a 64-wide one (the SME matmul lowering
+         regresses for reduction width > 64), so two chained 64-wide dots
+         nearly double QK throughput.
+    """
+    if SWAP_GRID:
+        start_m = tl.program_id(0)
+        off_hz = tl.program_id(1)
+    else:
+        off_hz = tl.program_id(0)
+        start_m = tl.program_id(1)
+    batch_id = off_hz // q_head_num
+    head_id = off_hz % q_head_num
+    kv_head_id = head_id // GROUP_HEAD
+
+    q_offset = (
+        batch_id.to(tl.int64) * stride_q_batch + head_id.to(tl.int64) * stride_q_head
+    )
+    o_offset = (
+        batch_id.to(tl.int64) * stride_o_batch + head_id.to(tl.int64) * stride_o_head
+    )
+    kv_offset = (
+        batch_id.to(tl.int64) * stride_k_batch + kv_head_id.to(tl.int64) * stride_k_head
+    )
+
+    offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, HEAD_DIM)
+    HD2: tl.constexpr = HEAD_DIM // 2
+    offs_h = tl.arange(0, HD2)
+
+    Q_ptr = (
+        Q
+        + q_offset
+        + offs_m[:, None] * stride_q_seqlen
+        + offs_d[None, :] * stride_q_headsize
+    )
+    O_ptr = (
+        Out
+        + o_offset
+        + offs_m[:, None] * stride_o_seqlen
+        + offs_d[None, :] * stride_o_headsize
+    )
+    query = tl.load(Q_ptr)
+    # Split query head-dim in two halves: [BLOCK_M, HEAD_DIM] -> two [BLOCK_M, HEAD_DIM/2]
+    q_halves = tl.permute(tl.reshape(query, [BLOCK_M, 2, HD2]), [0, 2, 1])
+    q0, q1 = tl.split(q_halves)
+
+    K0_ptr = (
+        K
+        + kv_offset
+        + offs_n[None, :] * stride_k_seqlen
+        + offs_h[:, None] * stride_k_headsize
+    )
+    K1_ptr = K0_ptr + HD2 * stride_k_headsize
+    V_ptr = (
+        V
+        + kv_offset
+        + offs_n[:, None] * stride_v_seqlen
+        + offs_d[None, :] * stride_v_headsize
+    )
+
+    m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
+    # The first iteration's alpha is exp2(-inf - m) = 0, so l starts at 0
+    # (mathematically the same as 1.0). Starting from 1.0 is miscompiled on
+    # this backend for BLOCK_N >= 32: the first rescale leaves a stale 1.0.
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+    qk_scale = sm_scale * LOG2E
+
+    if IS_CAUSAL:
+        hi = tl.minimum((start_m + 1) * BLOCK_M, KV_CTX)
+    else:
+        hi = KV_CTX
+
+    for start_n in range(0, hi, BLOCK_N):
+        key0 = tl.load(K0_ptr, cache_modifier=".cg")
+        key1 = tl.load(K1_ptr, cache_modifier=".cg")
+        qk = tl.dot(q0, key0, allow_tf32=False)
+        qk = tl.dot(q1, key1, qk, allow_tf32=False)
+        qk *= qk_scale
+        if IS_CAUSAL:
+            qk += tl.where(offs_m[:, None] >= (start_n + offs_n[None, :]), 0.0, -1.0e6)
+        m_ij = tl.maximum(m_i, tl.max(qk, 1))
+        p = tl.math.exp2(qk - m_ij[:, None])
+        l_ij = tl.sum(p, 1)
+        alpha = tl.math.exp2(m_i - m_ij)
+        l_i = l_i * alpha + l_ij
+        acc = acc * alpha[:, None]
+        value = tl.load(V_ptr, cache_modifier=".cg")
+        p = p.to(value.dtype)
+        acc = tl.dot(p, value, acc, allow_tf32=False)
+        m_i = m_ij
+        K0_ptr += BLOCK_N * stride_k_seqlen
+        K1_ptr += BLOCK_N * stride_k_seqlen
+        V_ptr += BLOCK_N * stride_v_seqlen
+
+    m_i += tl.math.log2(l_i)
+    acc = acc / l_i[:, None]
+    tl.store(M + off_hz * Q_CTX + offs_m, m_i)
+    tl.store(O_ptr, acc.to(Out.type.element_ty))
+
+
 @libentry()
 @libtuner(
     configs=_ATTN_PREFILL_CONFIGS,
@@ -270,7 +427,10 @@ def _attn_fwd_prefill(
     )
 
     m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
-    l_i = tl.zeros([BLOCK_M], dtype=tl.float32) + 1.0
+    # The first iteration's alpha is exp2(-inf - m) = 0, so l starts at 0
+    # (mathematically the same as 1.0). Starting from 1.0 is miscompiled on
+    # this backend for BLOCK_N >= 32: the first rescale leaves a stale 1.0.
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
     qk_scale = sm_scale
 
@@ -757,17 +917,78 @@ def _prefill_forward(
 
     # Prefill
     o = torch.empty_like(query, dtype=value.dtype)
+    M = torch.empty(
+        (query.shape[0], q_head_num, Q_CTX),
+        device=query.device,
+        dtype=torch.float32,
+    )
+
+    KV_CTX = key.shape[2]
+    # Aligned fast path: unmasked loop + split head-dim QK dot.  Falls back to
+    # the general masked kernel for non-power-of-two head sizes, fp32, masks,
+    # or sequence lengths that are not tile-aligned.
+    SPLIT_BLOCK_M = 128
+    SPLIT_BLOCK_N = 128
+    if (
+        attn_mask is None
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and HEAD_DIM_ACTUAL == HEAD_DIM_POW2
+        and HEAD_DIM_POW2 in (64, 128)
+        and Q_CTX % SPLIT_BLOCK_M == 0
+        and KV_CTX % SPLIT_BLOCK_N == 0
+    ):
+        swap_grid = not is_causal
+        num_warps = 8 if HEAD_DIM_POW2 >= 128 else 4
+        if swap_grid:
+            grid = (triton.cdiv(Q_CTX, SPLIT_BLOCK_M), query.shape[0] * q_head_num, 1)
+        else:
+            grid = (query.shape[0] * q_head_num, triton.cdiv(Q_CTX, SPLIT_BLOCK_M), 1)
+        with torch_device_fn.device(query.device):
+            _attn_fwd_prefill_split[grid](
+                query,
+                key,
+                value,
+                sm_scale,
+                M,
+                o,
+                query.stride(0),
+                query.stride(1),
+                query.stride(2),
+                query.stride(3),
+                key.stride(0),
+                key.stride(1),
+                key.stride(2),
+                key.stride(3),
+                value.stride(0),
+                value.stride(1),
+                value.stride(2),
+                value.stride(3),
+                o.stride(0),
+                o.stride(1),
+                o.stride(2),
+                o.stride(3),
+                query.shape[0],
+                q_head_num,
+                kv_head_num,
+                q_head_num // kv_head_num,
+                Q_CTX,
+                KV_CTX,
+                HEAD_DIM_POW2,
+                BLOCK_M=SPLIT_BLOCK_M,
+                BLOCK_N=SPLIT_BLOCK_N,
+                IS_CAUSAL=is_causal,
+                SWAP_GRID=swap_grid,
+                num_warps=num_warps,
+                num_stages=1,
+            )
+        return o, M
+
     stage = 3 if is_causal else 1
     attn_mask, HAS_ATTN_MASK, mask_strides = _prepare_attn_mask(
         query,
         key,
         attn_mask,
         q_head_num,
-    )
-    M = torch.empty(
-        (query.shape[0], q_head_num, Q_CTX),
-        device=query.device,
-        dtype=torch.float32,
     )
     args = _prefill_kernel_args(
         query,

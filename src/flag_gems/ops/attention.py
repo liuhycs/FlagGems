@@ -283,7 +283,10 @@ def _attn_fwd(
 
     # initialize pointer to m and l
     m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
-    l_i = tl.zeros([BLOCK_M], dtype=tl.float32) + 1.0
+    # The first iteration's alpha is exp2(-inf - m) = 0, so l starts at 0
+    # (mathematically the same as 1.0). Starting from 1.0 is miscompiled on
+    # Iluvatar for BLOCK_N >= 32: the first rescale leaves a stale 1.0 in l.
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
     # load scales
     qk_scale = sm_scale
