@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -24,8 +25,33 @@ from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.random_utils import philox_backend_seed_offset
 
+from .argsort import argsort as _mthreads_argsort
+
 device_ = device
 logger = logging.getLogger(__name__)
+
+# The radix-sort pipeline (digit histogram + per-pass decoupled lookback +
+# duplicate-key shuffle) needs many kernel launches and global atomics, which
+# dominate on MUSA for the sizes used by randperm callers.  Instead generate
+# the permutation directly as a keyed Feistel (format-preserving) permutation
+# over a balanced product domain [0, A*B) with cycle walking back into
+# [0, n).  This is a single branch-light Triton launch.
+_RANDPERM_FEISTEL_MAX = 1 << 24
+_RANDPERM_FEISTEL_BLOCK = 128
+_RANDPERM_FEISTEL_WARPS = 4
+# 4 rounds keeps a strong statistical margin while staying launch-bound; the
+# walk bound makes large cycle-walking tails effectively impossible
+# (failure probability for a random permutation is < 1e-9 for n >= 64).
+_RANDPERM_FEISTEL_ROUNDS = 4
+_RANDPERM_FEISTEL_WALK = 16
+
+# Larger inputs keep the generic random-key sort pipeline (medium sizes use
+# the mthreads argsort, which has a tuned merge path for short arrays).
+_RANDPERM_SORT_MAX = 1 << 24
+_RANDPERM_KEYGEN_BLOCK = 1024
+# 16-bit keys are enough to keep the collision rate negligible for small n and
+# sort noticeably faster than 32-bit keys on this backend.
+_RANDPERM_I16_MAX = 16384
 
 _MIN_INT8_VAL = tl.constexpr(torch.iinfo(torch.int8).min)
 _MAX_INT8_VAL = tl.constexpr(torch.iinfo(torch.int8).max)
@@ -423,6 +449,147 @@ def sort_by_key(key, value, valid_bits, generator=None):
         return v_out
 
 
+@triton.jit(do_not_specialize=["seed", "offset", "n_elements"])
+def _randperm_keygen_kernel(
+    keys_out,
+    n_elements,
+    seed,
+    offset,
+    BLOCK: tl.constexpr,
+    KEY_I16: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    i = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = i < n_elements
+    counter = offset.to(tl.uint64) + i.to(tl.uint64)
+    lo = counter.to(tl.uint32)
+    hi = (counter >> 32).to(tl.uint32)
+    r0, r1, r2, r3 = tl.philox(seed.to(tl.uint64), lo, hi, lo * 0, lo * 0)
+    if KEY_I16:
+        keys = (r0.to(tl.int32) >> 16).to(tl.int16)
+    else:
+        keys = r0.to(tl.int32)
+    tl.store(keys_out + i, keys, mask=mask)
+
+
+def _randperm_sort(n, dtype, device, generator):
+    """Permutation via generation of random keys followed by a stable sort."""
+    use_i16 = n <= _RANDPERM_I16_MAX
+    key_dtype = torch.int16 if use_i16 else torch.int32
+    keys = torch.empty(n, dtype=key_dtype, device=device)
+    block = _RANDPERM_KEYGEN_BLOCK
+    grid = (triton.cdiv(n, block),)
+    with torch_device_fn.device(device):
+        seed, offset = philox_backend_seed_offset(n, generator=generator)
+        _randperm_keygen_kernel[grid](
+            keys,
+            n,
+            seed,
+            offset,
+            BLOCK=block,
+            KEY_I16=use_i16,
+            num_warps=4,
+        )
+    perm = _mthreads_argsort(keys)
+    if dtype != torch.int64:
+        # Use a plain copy into a fresh output instead of ``.to(dtype)``: the
+        # generic ``_to_copy`` override adds measurable launch overhead on this
+        # backend for the short arrays randperm produces.
+        converted = torch.empty(n, dtype=dtype, device=device)
+        converted.copy_(perm)
+        perm = converted
+    return perm
+
+
+@triton.jit
+def _randperm_mix32(x):
+    x = x.to(tl.uint32)
+    x = x ^ (x >> 16)
+    x = x * tl.full((), 0x7FEB352D, tl.uint32)
+    x = x ^ (x >> 15)
+    x = x * tl.full((), 0x045D9F3B, tl.uint32)
+    x = x ^ (x >> 16)
+    return x
+
+
+@triton.jit
+def _randperm_feistel(x, key, A: tl.constexpr, B: tl.constexpr, ROUNDS: tl.constexpr):
+    # Feistel permutation over the product domain [0, A*B).  Consecutive
+    # rounds alternate between the A x B and B x A state shapes with an
+    # additive round function, so ROUNDS must be even for the output to be
+    # expressed back in the A x B domain.
+    left = x // B
+    right = x % B
+    for i in tl.static_range(0, ROUNDS):
+        rc = tl.full((), 0x9E3779B9, tl.uint32) * (i + 1)
+        if i % 2 == 0:
+            f = _randperm_mix32(right.to(tl.uint32) ^ key ^ rc) % A
+            left, right = right, (left + f) % A
+        else:
+            f = _randperm_mix32(right.to(tl.uint32) ^ key ^ rc) % B
+            left, right = right, (left + f) % B
+    return left * B + right
+
+
+@triton.jit(do_not_specialize=["seed", "offset", "n_elements"])
+def _randperm_feistel_kernel(
+    out_ptr,
+    n_elements,
+    seed,
+    offset,
+    A: tl.constexpr,
+    B: tl.constexpr,
+    ROUNDS: tl.constexpr,
+    WALK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    i = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = i < n_elements
+    key = _randperm_mix32(seed.to(tl.uint32) ^ offset.to(tl.uint32))
+    y = _randperm_feistel(i.to(tl.uint32), key, A, B, ROUNDS)
+    # Cycle walking: for a balanced factor pair A*B >= n the domain overhead is
+    # small, so only a few extra iterations are ever needed.  The loop is
+    # written branch-free so the MUSA compiler emits straight-line code.
+    for _ in tl.static_range(0, WALK):
+        y = tl.where(y >= n_elements, _randperm_feistel(y, key, A, B, ROUNDS), y)
+    tl.store(out_ptr + i, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _randperm_feistel_shape(n):
+    if n & (n - 1) == 0:
+        bits = n.bit_length() - 1
+        a = 1 << (bits // 2)
+        return a, n // a
+    a = math.isqrt(n)
+    if a * a < n:
+        a += 1
+    b = (n + a - 1) // a
+    return a, b
+
+
+def _randperm_feistel_launch(n, dtype, device, generator):
+    a, b = _randperm_feistel_shape(n)
+    out = torch.empty(n, dtype=dtype, device=device)
+    block = _RANDPERM_FEISTEL_BLOCK
+    grid = (triton.cdiv(n, block),)
+    with torch_device_fn.device(device):
+        seed, offset = philox_backend_seed_offset(n, generator=generator)
+        _randperm_feistel_kernel[grid](
+            out,
+            n,
+            seed,
+            offset,
+            A=a,
+            B=b,
+            ROUNDS=_RANDPERM_FEISTEL_ROUNDS,
+            WALK=_RANDPERM_FEISTEL_WALK,
+            BLOCK=block,
+            num_warps=_RANDPERM_FEISTEL_WARPS,
+        )
+    return out
+
+
 def randperm(
     n,
     *,
@@ -440,6 +607,46 @@ def randperm(
 
     if device is None:
         device = torch.device(device_.name)
+    else:
+        device = torch.device(device)
+
+    is_fast_musa = (
+        layout == torch.strided
+        and not requires_grad
+        and not pin_memory
+        and device.type == "musa"
+    )
+    if is_fast_musa and 0 <= n <= _RANDPERM_FEISTEL_MAX:
+        use_out = (
+            out is not None
+            and out.dtype == dtype
+            and out.device.type == device.type
+            and (device.index is None or out.device.index == device.index)
+            and out.ndim == 1
+            and out.numel() == n
+            and out.is_contiguous()
+        )
+        if n == 0:
+            return out if use_out else torch.empty(0, dtype=dtype, device=device)
+        if n == 1:
+            result = out if use_out else torch.empty(1, dtype=dtype, device=device)
+            result.fill_(0)
+            return result
+        perm = _randperm_feistel_launch(n, dtype, device, generator)
+        if use_out:
+            out.copy_(perm)
+            return out
+        return perm
+
+    if out is None and is_fast_musa and 0 <= n <= _RANDPERM_SORT_MAX:
+        if n == 0:
+            return torch.empty(0, dtype=dtype, device=device)
+        if n == 1:
+            result = torch.empty(1, dtype=dtype, device=device)
+            result.fill_(0)
+            return result
+        return _randperm_sort(n, dtype, device, generator)
+
     in_range = torch.arange(n, dtype=dtype, device=device)
 
     u8max = 2**8
