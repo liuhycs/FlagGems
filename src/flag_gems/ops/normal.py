@@ -17,26 +17,42 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
-from flag_gems.ops.randn import randn_kernel
+from flag_gems.ops.randn import pair_uniform_to_normal_fast, randn_kernel
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.indexing import contiguous_strides
 from flag_gems.utils.kernel_utils import PreparedLaunch, _copy_kernel
-from flag_gems.utils.random_utils import philox_backend_seed_offset
+from flag_gems.utils.random_utils import (
+    philox_backend_seed_offset,
+    uint_to_uniform_float,
+)
 from flag_gems.utils.shape_utils import broadcast_shapes, volume
+
+# Large tile for zero fills: small 256-element tiles are launch-bound and reach
+# only ~25% of achievable bandwidth on Iluvatar BI-V150.
+ZERO_FILL_BLOCK = 4096
+
+
+def _zero_fill_launch(count, shape):
+    return PreparedLaunch(
+        _copy_kernel,
+        triton.cdiv(count, ZERO_FILL_BLOCK),
+        (
+            count,
+            shape,
+            contiguous_strides(shape),
+            True,
+            True,
+            ZERO_FILL_BLOCK,
+        ),
+    )
 
 
 def make_zero_plan(*inputs):
     specs = tuple((tuple(x.shape), x.dtype, x.device, x.numel()) for x in inputs)
-    fills = tuple(
-        PreparedLaunch(
-            _copy_kernel,
-            triton.cdiv(count, 256),
-            (count, shape, contiguous_strides(shape), True, True, 256),
-        )
-        for shape, _, _, count in specs
-    )
+    fills = tuple(_zero_fill_launch(count, shape) for shape, _, _, count in specs)
 
     def backward():
         outputs = []
@@ -85,6 +101,185 @@ def transform_func_float_tensor(val, std, mean):
 @triton.jit
 def transform_func_float_float(val, std, mean):
     return val * std + mean
+
+
+@triton.jit(do_not_specialize=["philox_seed", "philox_offset"])
+def _normal_float_fused_kernel(
+    out_ptr,
+    N,
+    philox_seed,
+    philox_offset,
+    mean,
+    std,
+    BLOCK: tl.constexpr = 512,
+):
+    """Fused standard-normal draw + affine transform (mean/std scalars)."""
+    philox_seed = philox_seed.to(tl.int64)
+    philox_offset = philox_offset.to(tl.int64)
+    c0 = (philox_offset & 0xFFFFFFFF).to(tl.uint32)
+    c1 = ((philox_offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    i4 = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    c0 += i4
+    _O = c0 * 0
+    r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, _O, _O)
+    u0 = uint_to_uniform_float(r0)
+    u1 = uint_to_uniform_float(r1)
+    u2 = uint_to_uniform_float(r2)
+    u3 = uint_to_uniform_float(r3)
+    n0, n1 = pair_uniform_to_normal_fast(u0, u1)
+    n2, n3 = pair_uniform_to_normal_fast(u2, u3)
+    off_0 = tl.program_id(0) * BLOCK * 4 + tl.arange(0, BLOCK)
+    off_1 = off_0 + BLOCK
+    off_2 = off_1 + BLOCK
+    off_3 = off_2 + BLOCK
+    dtype = out_ptr.dtype.element_ty
+    tl.store(
+        out_ptr + off_0,
+        (n0 * std + mean).to(dtype),
+        mask=off_0 < N,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        out_ptr + off_1,
+        (n1 * std + mean).to(dtype),
+        mask=off_1 < N,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        out_ptr + off_2,
+        (n2 * std + mean).to(dtype),
+        mask=off_2 < N,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        out_ptr + off_3,
+        (n3 * std + mean).to(dtype),
+        mask=off_3 < N,
+        eviction_policy="evict_first",
+    )
+
+
+@triton.jit(do_not_specialize=["philox_seed", "philox_offset"])
+def _normal_tensor_fused_kernel(
+    out_ptr,
+    mean_ptr,
+    std_ptr,
+    N,
+    philox_seed,
+    philox_offset,
+    MEAN_TENSOR: tl.constexpr,
+    STD_TENSOR: tl.constexpr,
+    BLOCK: tl.constexpr = 512,
+):
+    """Fused standard-normal draw + affine transform (scalar/tensor mean/std)."""
+    philox_seed = philox_seed.to(tl.int64)
+    philox_offset = philox_offset.to(tl.int64)
+    c0 = (philox_offset & 0xFFFFFFFF).to(tl.uint32)
+    c1 = ((philox_offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    i4 = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    c0 += i4
+    _O = c0 * 0
+    r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, _O, _O)
+    u0 = uint_to_uniform_float(r0)
+    u1 = uint_to_uniform_float(r1)
+    u2 = uint_to_uniform_float(r2)
+    u3 = uint_to_uniform_float(r3)
+    n0, n1 = pair_uniform_to_normal_fast(u0, u1)
+    n2, n3 = pair_uniform_to_normal_fast(u2, u3)
+    off_0 = tl.program_id(0) * BLOCK * 4 + tl.arange(0, BLOCK)
+    off_1 = off_0 + BLOCK
+    off_2 = off_1 + BLOCK
+    off_3 = off_2 + BLOCK
+    dtype = out_ptr.dtype.element_ty
+    m0 = (
+        tl.load(mean_ptr + off_0, mask=off_0 < N, other=0.0)
+        if MEAN_TENSOR
+        else mean_ptr
+    )
+    s0 = tl.load(std_ptr + off_0, mask=off_0 < N, other=1.0) if STD_TENSOR else std_ptr
+    tl.store(
+        out_ptr + off_0,
+        (n0 * s0 + m0).to(dtype),
+        mask=off_0 < N,
+        eviction_policy="evict_first",
+    )
+    m1 = (
+        tl.load(mean_ptr + off_1, mask=off_1 < N, other=0.0)
+        if MEAN_TENSOR
+        else mean_ptr
+    )
+    s1 = tl.load(std_ptr + off_1, mask=off_1 < N, other=1.0) if STD_TENSOR else std_ptr
+    tl.store(
+        out_ptr + off_1,
+        (n1 * s1 + m1).to(dtype),
+        mask=off_1 < N,
+        eviction_policy="evict_first",
+    )
+    m2 = (
+        tl.load(mean_ptr + off_2, mask=off_2 < N, other=0.0)
+        if MEAN_TENSOR
+        else mean_ptr
+    )
+    s2 = tl.load(std_ptr + off_2, mask=off_2 < N, other=1.0) if STD_TENSOR else std_ptr
+    tl.store(
+        out_ptr + off_2,
+        (n2 * s2 + m2).to(dtype),
+        mask=off_2 < N,
+        eviction_policy="evict_first",
+    )
+    m3 = (
+        tl.load(mean_ptr + off_3, mask=off_3 < N, other=0.0)
+        if MEAN_TENSOR
+        else mean_ptr
+    )
+    s3 = tl.load(std_ptr + off_3, mask=off_3 < N, other=1.0) if STD_TENSOR else std_ptr
+    tl.store(
+        out_ptr + off_3,
+        (n3 * s3 + m3).to(dtype),
+        mask=off_3 < N,
+        eviction_policy="evict_first",
+    )
+
+
+def _normal_fused_scalar(out, mean, std, *, generator=None):
+    """Draw N(mean, std) into ``out`` in one pass (scalar mean/std)."""
+    N = out.numel()
+    grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
+    increment = triton.cdiv(N, UNROLL)
+    philox_seed, philox_offset = philox_backend_seed_offset(
+        increment, generator=generator
+    )
+    with torch_device_fn.device(out.device):
+        _normal_float_fused_kernel[grid_fn](
+            out, N, philox_seed, philox_offset, mean, std
+        )
+    return out
+
+
+def _normal_fused_tensors(
+    out, mean, std, mean_is_tensor, std_is_tensor, *, generator=None
+):
+    """Draw N(mean, std) into ``out`` in one pass (tensor/scalar mean/std)."""
+    N = out.numel()
+    grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
+    increment = triton.cdiv(N, UNROLL)
+    philox_seed, philox_offset = philox_backend_seed_offset(
+        increment, generator=generator
+    )
+    mean_arg = mean if mean_is_tensor else mean
+    std_arg = std if std_is_tensor else std
+    with torch_device_fn.device(out.device):
+        _normal_tensor_fused_kernel[grid_fn](
+            out,
+            mean_arg,
+            std_arg,
+            N,
+            philox_seed,
+            philox_offset,
+            mean_is_tensor,
+            std_is_tensor,
+        )
+    return out
 
 
 def normal_distribution(shape, device, *, generator=None, out=None):
@@ -143,6 +338,13 @@ def _normal__raw(self, mean=0, std=1, *, generator=None):
     logger.debug("GEMS NORMAL_")
     shape = self.shape
     device = self.device
+    if (
+        self.numel()
+        and not isinstance(mean, torch.Tensor)
+        and not isinstance(std, torch.Tensor)
+    ):
+        _normal_fused_scalar(self, float(mean), float(std), generator=generator)
+        return self
     self = normal_distribution(shape, device, generator=generator, out=self)
     transform_func_float_float(self, std, mean, out0=self)
     return self
@@ -154,18 +356,7 @@ class _NormalInplaceFunction(torch.autograd.Function):
     def forward(ctx, value, mean, std, generator):
         ctx.mark_dirty(value)
         ctx.spec = (tuple(value.shape), value.dtype, value.device, value.numel())
-        ctx.zero = PreparedLaunch(
-            _copy_kernel,
-            triton.cdiv(value.numel(), 256),
-            (
-                value.numel(),
-                tuple(value.shape),
-                contiguous_strides(value.shape),
-                True,
-                True,
-                256,
-            ),
-        )
+        ctx.zero = _zero_fill_launch(value.numel(), tuple(value.shape))
         result = _normal__raw(value, mean, std, generator=generator)
         return result
 
@@ -186,6 +377,14 @@ def _normal_tensor_tensor_raw(mean, std, *, generator=None):
     result = torch.empty(shape, device=device, dtype=mean.dtype)
     if result.numel() == 0:
         return result
+    if (
+        mean.shape == shape
+        and std.shape == shape
+        and mean.is_contiguous()
+        and std.is_contiguous()
+        and result.is_contiguous()
+    ):
+        return _normal_fused_tensors(result, mean, std, True, True, generator=generator)
     out = normal_distribution(shape, device, generator=generator)
     return transform_func_tensor_tensor(out, std, mean, out0=result)
 
@@ -197,6 +396,10 @@ def _normal_tensor_float_raw(mean, std, *, generator=None):
     result = torch.empty(shape, device=device, dtype=mean.dtype)
     if result.numel() == 0:
         return result
+    if mean.is_contiguous() and result.is_contiguous():
+        return _normal_fused_tensors(
+            result, mean, std, True, False, generator=generator
+        )
     out = normal_distribution(shape, device, generator=generator)
     return transform_func_tensor_float(out, std, mean, out0=result)
 
@@ -208,6 +411,10 @@ def _normal_float_tensor_raw(mean, std, *, generator=None):
     result = torch.empty(shape, device=device, dtype=std.dtype)
     if result.numel() == 0:
         return result
+    if std.is_contiguous() and result.is_contiguous():
+        return _normal_fused_tensors(
+            result, mean, std, False, True, generator=generator
+        )
     out = normal_distribution(shape, device, generator=generator)
     return transform_func_float_tensor(out, std, mean, out0=result)
 
