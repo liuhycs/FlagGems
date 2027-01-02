@@ -12,12 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+
 import pytest
 import torch
 
 import flag_gems
 
 from . import accuracy_utils as utils
+
+
+@functools.lru_cache(maxsize=None)
+def _complex_neg_view_supported():
+    """Whether the device can materialise a complex negative view natively."""
+    probe = torch.tensor([1 + 2j], dtype=torch.complex64, device=flag_gems.device)
+    try:
+        torch.resolve_neg(torch._neg_view(probe)).cpu()
+    except Exception:  # noqa: BLE001 - any failure means "not supported"
+        return False
+    return True
 
 
 @pytest.mark.masked_fill
@@ -224,18 +237,10 @@ def test_masked_fill_mutual_broadcast_and_wide_values(shape, value_kind):
 @pytest.mark.masked_fill
 @pytest.mark.parametrize("dtype", [torch.float64, torch.complex64, torch.complex128])
 def test_masked_fill_precise_scalar_and_complex(dtype):
-    if (
-        dtype in (torch.float64, torch.complex128)
-        and flag_gems.vendor_name == "mthreads"
-    ):
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
-    if (
-        dtype in (torch.float64, torch.complex128)
-        and flag_gems.vendor_name == "enflame"
-    ):
+    if dtype in (torch.float64, torch.complex128) and not utils.fp64_is_supported:
         pytest.skip(
-            "enflame GCU400 has no native FP64 arithmetic; "
-            "device transfer narrows Double to Float so exact FP64 fill is unreachable"
+            "the backend does not support FP64 storage/arithmetic; "
+            "exact FP64 fill is unreachable"
         )
     value = 1.0000000000001 if not dtype.is_complex else 1.0000000000001 + 2j
     source = torch.tensor([3, 4, 5], dtype=dtype)
@@ -380,6 +385,11 @@ def test_masked_fill_negative_floating_scalar_to_uint8_rejected(method):
 @pytest.mark.parametrize("flags", ["conj", "neg", "conj_neg"])
 @pytest.mark.parametrize("value_kind", ["scalar", "conj_tensor", "neg_real_tensor"])
 def test_masked_fill_complex_lazy_views(inplace, flags, value_kind):
+    if "neg" in flags and not _complex_neg_view_supported():
+        pytest.skip(
+            "the device's native complex negate kernel cannot materialise a "
+            "complex negative view"
+        )
     base = torch.tensor(
         [1 + 2j, 11 + 12j, 3 - 4j, 13 + 14j, -5 + 6j, 15 + 16j],
         dtype=torch.complex64,

@@ -77,6 +77,11 @@ def repeat_interleave_dim_kernel(
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_ILUVATAR REPEAT_INTERLEAVE_SELF_INT")
+    if inp.is_neg():
+        # Triton reads physical storage; materialise the lazy negation first.
+        from flag_gems.ops.resolve_neg import resolve_neg
+
+        inp = resolve_neg(inp)
 
     if dim is None:
         inp = inp.contiguous().flatten()

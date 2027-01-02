@@ -94,6 +94,16 @@ def resolve_neg(A: torch.Tensor):
     if not A.is_neg():
         return A
 
+    if A.is_complex():
+        # This backend's Triton fork cannot canonicalize complex pointer types
+        # (``KeyError: 'complex64'``), so negate the real/imag halves through a
+        # float32 view instead.
+        real = torch.view_as_real(A)
+        if real.is_neg():
+            real = real.detach()
+            torch._C._set_neg(real, False)
+        return torch.view_as_complex(neg_func(real.contiguous()).contiguous())
+
     strides = A.stride()
     storage_offset = A.storage_offset()
 
