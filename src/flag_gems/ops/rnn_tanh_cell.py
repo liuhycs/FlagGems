@@ -53,11 +53,21 @@ _tanh = tl_extra_shim.tanh
 
 @triton.jit
 def _round(value, ROUND_DTYPE: tl.constexpr, ACC_DTYPE: tl.constexpr):
-    """Round an accumulator through the input dtype, as an eager op would."""
+    """Round an accumulator through the input dtype, as an eager op would.
+
+    The select preserves every value bit-for-bit (``q == q`` holds for every
+    non-NaN value, including infinities and signed zeros, and NaN selects the
+    NaN branch). It keeps the FlagTree Ascend compiler from folding
+    ``extf(truncf(x))`` back to ``x`` after a ``tl.dot`` accumulator, which
+    would otherwise skip the rounding entirely and lose the eager-op
+    boundaries the accuracy tests compare against.
+    """
     if ROUND_DTYPE == ACC_DTYPE:
         return value
     else:
-        return value.to(ROUND_DTYPE).to(ACC_DTYPE)
+        rounded = value.to(ROUND_DTYPE)
+        rounded = tl.where(rounded == rounded, rounded, float("nan"))
+        return rounded.to(ACC_DTYPE)
 
 
 @libentry()
