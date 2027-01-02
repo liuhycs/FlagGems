@@ -18,6 +18,8 @@ import torch
 import triton
 from triton import language as tl
 
+from flag_gems.ops.repeat_interleave import _short_indices_kernel
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 from flag_gems.utils.shape_utils import c_contiguous_stride
@@ -156,25 +158,69 @@ def fused_repeat_and_index_select(inp, repeats, dim):
     return out
 
 
-# DispatchKeySet to redispatch to the native ATen implementation,
-# bypassing our registered dispatch override (avoids recursion).
-_FALLBACK_KEYSET = torch._C.DispatchKeySet(
-    torch._C.DispatchKey.CompositeExplicitAutograd
-)
+@triton.jit(do_not_specialize=["width", "count", "total"])
+def _metax_repeat_copy_kernel(
+    inp, indices, out, width, count, total, BLOCK: tl.constexpr
+):
+    """Copy output rows by gathering the source row from a precomputed map.
+
+    ``indices`` maps each output row (within a batch) to its source row
+    (produced by the generic short-prefix scan), so the copy needs no
+    per-tile binary search.
+    """
+    ob = tl.program_id(1).to(tl.int64)
+    tile = tl.program_id(0)
+    outer = ob // total
+    row = ob - outer * total
+    src = tl.load(indices + row).to(tl.int64)
+    src_row = outer * count + src
+    col = tile * BLOCK + tl.arange(0, BLOCK)
+    m = col < width
+    v = tl.load(inp + src_row * width + col, m, 0)
+    tl.store(out + ob * width + col, v, m)
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_METAX REPEAT_INTERLEAVE_SELF_TENSOR")
-    from flag_gems.ops.repeat_interleave import _needs_gather
-
-    if _needs_gather(inp) or dim is None:
-        from flag_gems.ops.repeat_interleave import (
-            repeat_interleave_self_tensor as common_repeat,
-        )
-
-        return common_repeat(inp, repeats, dim, output_size=output_size)
-    return (
-        torch.ops.aten.repeat_interleave.self_Tensor.redispatch(  # allow-torch-compute
-            _FALLBACK_KEYSET, inp, repeats, dim=dim, output_size=output_size
-        )
+    from flag_gems.ops.repeat_interleave import _needs_gather, _tensor_input
+    from flag_gems.ops.repeat_interleave import (
+        repeat_interleave_self_tensor as common_repeat,
     )
+
+    if (
+        dim is None
+        or inp.ndim == 0
+        or _needs_gather(inp)
+        or inp.is_neg()
+        or not isinstance(repeats, torch.Tensor)
+        or repeats.ndim != 1
+        or repeats.dtype not in (torch.int32, torch.int64)
+        or repeats.device != inp.device
+        or repeats.numel() != inp.shape[dim]
+    ):
+        return common_repeat(inp, repeats, dim, output_size=output_size)
+
+    inp, dim, prefix, shape = _tensor_input(inp, repeats, dim, output_size)
+    total = shape[dim]
+    count = prefix.numel()
+    if inp.numel() == 0 or total == 0:
+        return torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    if not inp.is_contiguous() or max(inp.numel(), total) > 2**31 - 1:
+        return common_repeat(inp, repeats, dim, output_size=output_size)
+    width = 1
+    for size in shape[dim + 1 :]:
+        width *= size
+    outer = 1
+    for size in shape[:dim]:
+        outer *= size
+    indices = torch.empty(total, dtype=torch.int32, device=inp.device)
+    out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    block = min(1024, triton.next_power_of_2(max(width, 1)))
+    tiles = triton.cdiv(width, block)
+    rows_per_batch = total
+    with torch_device_fn.device(inp.device):
+        _short_indices_kernel[(count,)](prefix, indices, total, BLOCK=64, num_warps=1)
+        _metax_repeat_copy_kernel[(tiles, outer * rows_per_batch)](
+            inp, indices, out, width, count, rows_per_batch, BLOCK=block, num_warps=4
+        )
+    return out
