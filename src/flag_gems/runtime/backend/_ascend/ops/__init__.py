@@ -442,6 +442,7 @@ from .linalg_cond import linalg_cond, linalg_cond_p_str
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
 from .linalg_eig import linalg_eig
+from .linalg_ldl_factor import ldl_factor
 from .linalg_lstsq import linalg_lstsq
 from .linalg_lu import linalg_lu, linalg_lu_out
 from .linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
@@ -1147,6 +1148,7 @@ __all__ = [
     "kthvalue",
     "l1_loss",
     "layer_norm",
+    "ldl_factor",
     "le_",
     "le_scalar",
     "le_scalar_",
