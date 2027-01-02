@@ -40,6 +40,7 @@ from ._safe_softmax import _safe_softmax
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
 from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
 from ._upsample_nearest_exact3d_backward import _upsample_nearest_exact3d_backward
+from ._validate_sparse_coo_tensor_args import _validate_sparse_coo_tensor_args
 from .absolute import absolute
 from .absolute_ import absolute_
 from .acos_ import acos_
@@ -770,6 +771,7 @@ __all__ = [
     "_upsample_bicubic2d_aa",
     "_upsample_bicubic2d_aa_backward",
     "_upsample_nearest_exact3d_backward",
+    "_validate_sparse_coo_tensor_args",
     "absolute",
     "absolute_",
     "acos_",

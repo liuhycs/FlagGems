@@ -100,6 +100,12 @@ def test_validate_sparse_coo_tensor_args_invalid(case):
             "through to the coalesced check, and aten::_validate_sparse_coo_tensor_args lacks that "
             "kernel on gcu (DispatchStub: missing kernel for gcu), so the messages cannot align"
         )
+    if flag_gems.vendor_name == "ascend" and case == "dtype":
+        pytest.skip(
+            "aten defect: Ascend's native validator rejects int32 COO indices with an "
+            "aclnnMinDim NPU internal error whose log tail carries a PID/timestamp "
+            "that cannot be byte-matched, instead of the scalar-type accessor message"
+        )
     indices = torch.tensor([[0, 1], [0, 0]], device=flag_gems.device)
     values = torch.zeros(2, device=flag_gems.device)
     if case == "bounds":
@@ -295,6 +301,13 @@ def test_validate_sparse_coo_tensor_args_index_dtype_message(dtype):
         pytest.skip(
             "aten defect: the reference aten::_validate_sparse_coo_tensor_args SIGABRTs on gcu while "
             f" handling the {dtype} index descriptor (process-level abort, not a catchable exception)"
+        )
+    if flag_gems.vendor_name == "ascend" and dtype in (torch.int32, torch.int16):
+        pytest.skip(
+            "aten defect: Ascend's native validator rejects non-bool integral COO "
+            "indices with an aclnnMinDim NPU internal error whose log tail carries "
+            "a PID/timestamp that cannot be byte-matched, instead of the scalar-type "
+            "accessor message"
         )
     indices = torch.zeros((2, 1), dtype=dtype, device=flag_gems.device)
     values = torch.zeros(1, device=flag_gems.device)
