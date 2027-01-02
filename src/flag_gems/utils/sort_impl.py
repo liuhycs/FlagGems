@@ -661,23 +661,44 @@ def sort_radix_dual_prefix_kernel(
     B: tl.constexpr,
     BR: tl.constexpr,
     PREFIX_INPLACE: tl.constexpr,
+    TILE: tl.constexpr,
 ):
     T: tl.constexpr = triton.cdiv(N, B)
-    BT: tl.constexpr = triton.next_power_of_2(T)
     CUMULATIVE: tl.constexpr = M * T * 256
     PREFIX: tl.constexpr = 2 * M * T * 256
     bins = (tl.program_id(0) % (256 // BR)) * BR + tl.arange(0, BR)
     row = tl.program_id(0) // (256 // BR)
-    tile = tl.arange(0, BT)
-    offset = (row.to(tl.int64) * T + tile[:, None]) * 256 + bins[None, :]
-    counts = tl.load(S + offset, tile[:, None] < T, other=0)
-    previous = tl.load(S + CUMULATIVE + offset, tile[:, None] < T, other=0)
-    base = tl.sum(previous, 0)
-    prefix = tl.cumsum(counts, 0) - counts + base[None, :] - previous
-    if PREFIX_INPLACE:
-        tl.store(S + offset, prefix, tile[:, None] < T)
-    else:
-        tl.store(S + PREFIX + offset, prefix, tile[:, None] < T)
+    # Sweep the tile dimension in TILE-sized chunks (TILE is the next power
+    # of two of T for small T, so the common case is a single chunk).
+    # Materializing all T tiles at once emits a T x BR tile whose IR grows
+    # with T; on MUSA large T (>= 16384 tiles) makes LLVM's O3 iterative
+    # SimplifyCFG fail to converge and abort the process, while moderate T
+    # (8192) takes ~40s to compile.  Chunking bounds the tile at 256 x BR
+    # and keeps compile time constant while staying bandwidth bound.
+    lane = tl.arange(0, TILE)
+    row_offset = row.to(tl.int64) * T * 256 + bins[None, :]
+    base = tl.zeros([BR], dtype=tl.int32)
+    for start in range(0, T, TILE):
+        tile = start + lane
+        mask = tile[:, None] < T
+        offset = row_offset + tile[:, None] * 256
+        previous = tl.load(S + CUMULATIVE + offset, mask, other=0)
+        base += tl.sum(previous, 0)
+    running = tl.zeros([BR], dtype=tl.int32)
+    for start in range(0, T, TILE):
+        tile = start + lane
+        mask = tile[:, None] < T
+        offset = row_offset + tile[:, None] * 256
+        counts = tl.load(S + offset, mask, other=0)
+        previous = tl.load(S + CUMULATIVE + offset, mask, other=0)
+        prefix = (
+            tl.cumsum(counts, 0) - counts + running[None, :] + base[None, :] - previous
+        )
+        if PREFIX_INPLACE:
+            tl.store(S + offset, prefix, mask)
+        else:
+            tl.store(S + PREFIX + offset, prefix, mask)
+        running += tl.sum(counts, 0)
 
 
 @libentry()
@@ -757,6 +778,7 @@ def _sort_radix_dual(x, descending, tuning, key_mode, passes, prefix_inplace):
     )
     grid = (tiles * m,)
     prefix_grid = (256 // prefix_bins * m,)
+    prefix_tile = min(256, triton.next_power_of_2(tiles))
     src_values = x
     src_indices = indices_a if indices_a is not None else indices_out
     for pass_id in range(passes):
@@ -785,6 +807,7 @@ def _sort_radix_dual(x, descending, tuning, key_mode, passes, prefix_inplace):
             block,
             prefix_bins,
             prefix_inplace,
+            prefix_tile,
             num_warps=hist_warps,
         )
         sort_radix_dual_scatter_kernel[grid](
