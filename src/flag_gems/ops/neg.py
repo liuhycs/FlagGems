@@ -33,6 +33,10 @@ _HYGON_NEG_PRESERVES_PAYLOAD = tl.constexpr(
     and tuple(map(int, torch.__version__.split(".")[:2])) >= (2, 13)
 )
 _MTHREADS_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "mthreads")
+# Iluvatar's native neg canonicalizes every fp16/bf16 NaN (whatever its sign
+# or payload) to the negative quiet NaN 0xffff; fp32 keeps its payload and only
+# flips the sign bit.
+_ILUVATAR_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "iluvatar")
 
 
 @triton.jit
@@ -59,6 +63,15 @@ def _flip_sign_bit(x, integer_type: tl.constexpr, width: tl.constexpr):
         result = tl.where(x == x, bits ^ sign, nan_bits).to(integer_type)
         return result.to(x.dtype, bitcast=True)
     flipped = (bits ^ sign).to(integer_type).to(x.dtype, bitcast=True)
+    if _ILUVATAR_NAN_SEMANTICS:
+        if width == 16:
+            # fp16/bf16 NaNs all canonicalize to 0xffff on Iluvatar, while
+            # fp32 keeps its payload and only flips the sign bit.
+            nan_bits = tl.full((), (1 << width) - 1, integer_type)
+            return tl.where(x == x, flipped, nan_bits.to(x.dtype, bitcast=True))
+        # fp32/fp64: the native neg flips the sign bit and preserves the NaN
+        # payload; `-x` here would canonicalize to the positive NaN.
+        return flipped
     return tl.where(x == x, flipped, -x)
 
 
