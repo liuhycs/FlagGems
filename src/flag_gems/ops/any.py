@@ -199,6 +199,96 @@ def _dense_logic_rows(
     tl.store(Out + row, reduced, row < M)
 
 
+@triton.jit
+def _metax_any_cols_kernel(
+    X,
+    Out,
+    N,
+    inner,
+    BI: tl.constexpr,
+    BR: tl.constexpr,
+    FIRST: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    # Reduce a middle dimension of a contiguous [outer, N, inner] tensor.
+    # Each program owns BI columns and scans N rows with coalesced loads, so
+    # an all-true prefix (the common case for random inputs) finishes inside
+    # the FIRST tiles; the rest of the column is only read when some tile is
+    # still unresolved.
+    column = tl.program_id(0) * BI + tl.arange(0, BI)
+    outer = tl.program_id(1)
+    if WIDE:
+        outer = outer.to(tl.int64)
+    col_mask = column < inner
+    base = X + outer * N * inner + column
+    row = tl.arange(0, BR)
+    resolved = tl.zeros([BI], dtype=tl.int32)
+    start = 0
+    for k in tl.static_range(FIRST):
+        r = k * BR + row
+        x = tl.load(
+            base + r[:, None].to(tl.int64) * inner,
+            (r[:, None] < N) & col_mask[None, :],
+            0,
+        )
+        resolved |= tl.max((x != 0).to(tl.int32), axis=0)
+        start += BR
+    if tl.min(tl.where(col_mask, resolved, 1), axis=0) != 0:
+        tl.store(Out + outer * inner + column, resolved != 0, col_mask)
+    else:
+        acc = tl.zeros([BR, BI], dtype=tl.int32)
+        for off in range(start, N, BR):
+            r = off + row
+            x = tl.load(
+                base + r[:, None].to(tl.int64) * inner,
+                (r[:, None] < N) & col_mask[None, :],
+                0,
+            )
+            acc |= (x != 0).to(tl.int32)
+        res = tl.max(acc, axis=0) | resolved
+        tl.store(Out + outer * inner + column, res != 0, col_mask)
+
+
+@triton.jit
+def _metax_any_rows_kernel(
+    X,
+    Out,
+    M,
+    N,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    SINGLE: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    # Row reduction for the trailing-dimension case, streamed over N so
+    # rows longer than one tile stay supported. int8 accumulators avoid the
+    # slow int1 ops on C550; SINGLE skips the loop when a row fits a tile.
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    row = pid * BM + tl.arange(0, BM)
+    col = tl.arange(0, BN)
+    if SINGLE:
+        x = tl.load(
+            X + row[:, None] * N + col[None, :],
+            (row[:, None] < M) & (col[None, :] < N),
+            0,
+        )
+        res = tl.max((x != 0).to(tl.int8), axis=1)
+    else:
+        acc = tl.zeros([BM, BN], dtype=tl.int8)
+        for off in range(0, N, BN):
+            c = off + col
+            x = tl.load(
+                X + row[:, None] * N + c[None, :],
+                (row[:, None] < M) & (c[None, :] < N),
+                0,
+            )
+            acc |= (x != 0).to(tl.int8)
+        res = tl.max(acc, axis=1)
+    tl.store(Out + row, res != 0, row < M)
+
+
 def any_dim(inp, dim=None, keepdim=False):
     logger.debug("GEMS ANY_DIM")
     shape = list(inp.shape)
@@ -249,6 +339,61 @@ def any_dim(inp, dim=None, keepdim=False):
                             inner,
                             bi,
                             br,
+                            inp.numel() >= 2**31,
+                            num_warps=4,
+                        )
+            return out if keepdim else out.squeeze(dim)
+        if (
+            runtime.device.vendor_name == "metax"
+            and inp.is_contiguous()
+            and not inp.is_complex()
+            and math.prod(shape[:dim]) <= 65535
+        ):
+            # MetaX C550: 2D tiles over the reduced axis avoid the slow
+            # dim_compress copy + int1 reduce. The column kernel stops after
+            # its first tiles when every column has already seen a true value.
+            n = shape[dim]
+            inner = math.prod(shape[dim + 1 :])
+            outer = math.prod(shape[:dim])
+            shape[dim] = 1
+            out = torch.empty(
+                shape,
+                dtype=torch.uint8 if inp.dtype == torch.uint8 else torch.bool,
+                device=inp.device,
+            )
+            if out.numel():
+                with torch_device_fn.device(inp.device):
+                    if inner == 1 and 0 < n <= 8192:
+                        bn = max(16, triton.next_power_of_2(n))
+                        bm = max(1, min(32, 1024 // bn))
+                        _metax_any_rows_kernel[(triton.cdiv(outer, bm),)](
+                            inp,
+                            out,
+                            outer,
+                            n,
+                            bm,
+                            bn,
+                            n <= bn,
+                            inp.numel() >= 2**31,
+                            num_warps=4,
+                        )
+                    else:
+                        bi = min(128, triton.next_power_of_2(inner))
+                        br = max(
+                            16,
+                            min(
+                                triton.next_power_of_2(max(n, 1)),
+                                max(16, 2048 // bi),
+                            ),
+                        )
+                        _metax_any_cols_kernel[(triton.cdiv(inner, bi), outer)](
+                            inp,
+                            out,
+                            n,
+                            inner,
+                            bi,
+                            br,
+                            1,
                             inp.numel() >= 2**31,
                             num_warps=4,
                         )

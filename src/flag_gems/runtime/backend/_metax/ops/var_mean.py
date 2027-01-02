@@ -155,6 +155,102 @@ def var_mean_kernel_2(
     tl.store(Var, var)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["correction", "N"])
+def var_mean_shift_rows_kernel(
+    X,
+    Var,
+    Mean,
+    N,
+    correction,
+    BLOCK_N: tl.constexpr,
+    SINGLE: tl.constexpr,
+):
+    # One contiguous row per program. A single pass over the row anchored at
+    # its first element: d = x - shift, sum(d) and sum(d*d) give both moments
+    # without a second read of the data. SINGLE selects the common case of a
+    # row that fits in one tile, avoiding the loop-carried accumulators.
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
+    pid = ext.program_id(0).to(tl.int64)
+    base = X + pid * N
+    cols = tl.arange(0, BLOCK_N)
+    shift = variance_shift(tl.load(base).to(cdtype))
+    if SINGLE:
+        mask = cols < N
+        x = tl.load(base + cols, mask, other=0.0).to(cdtype)
+        d = tl.where(mask, x - shift, 0.0)
+        s = tl.sum(d)
+        q = tl.sum(d * d)
+    else:
+        sum_d = tl.zeros([BLOCK_N], dtype=cdtype)
+        sum_d2 = tl.zeros([BLOCK_N], dtype=cdtype)
+        for off in range(0, N, BLOCK_N):
+            c = off + cols
+            mask = c < N
+            x = tl.load(base + c, mask, other=0.0).to(cdtype)
+            d = tl.where(mask, x - shift, 0.0)
+            sum_d += d
+            sum_d2 += d * d
+        s = tl.sum(sum_d)
+        q = tl.sum(sum_d2)
+    mean = shift + s / N
+    var = (q - s * s / N) / tl.maximum(N - correction, 0.0)
+    tl.store(Mean + pid, mean)
+    tl.store(Var + pid, var)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["correction", "N", "inner"])
+def var_mean_shift_cols_kernel(
+    X,
+    Var,
+    Mean,
+    N,
+    inner,
+    correction,
+    BI: tl.constexpr,
+    BR: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    # Reduce a middle dimension of a contiguous [outer, N, inner] tensor:
+    # each program owns BI columns and walks all N rows, so the input is
+    # read once with coalesced loads instead of being transposed into a
+    # dense copy first.
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
+    col = tl.program_id(0) * BI + tl.arange(0, BI)
+    outer = tl.program_id(1)
+    if WIDE:
+        outer = outer.to(tl.int64)
+    col_mask = col < inner
+    base = X + outer * N * inner + col
+    row = tl.arange(0, BR)
+    shift = variance_shift(tl.load(base, mask=col_mask, other=0.0).to(cdtype))
+    sum_d = tl.zeros([BR, BI], dtype=cdtype)
+    sum_d2 = tl.zeros([BR, BI], dtype=cdtype)
+    for off in range(0, N, BR):
+        r = off + row
+        mask = (r[:, None] < N) & col_mask[None, :]
+        x = tl.load(base + r[:, None].to(tl.int64) * inner, mask, other=0.0).to(cdtype)
+        d = tl.where(mask, x - shift[None, :], 0.0)
+        sum_d += d
+        sum_d2 += d * d
+    s = tl.sum(sum_d, axis=0)
+    q = tl.sum(sum_d2, axis=0)
+    mean = shift + s / N
+    var = (q - s * s / N) / tl.maximum(N - correction, 0.0)
+    out_off = outer * inner + col
+    tl.store(Mean + out_off, mean, col_mask)
+    tl.store(Var + out_off, var, col_mask)
+
+
+def _tile_pow2(n, cap):
+    return min(cap, max(16, triton.next_power_of_2(max(n, 1))))
+
+
 class VarMeanFunction(torch.autograd.Function):
     """Autograd bridge for ``var_mean``.
 
@@ -206,6 +302,51 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
 var_mean.attaches_autograd = True
 
 
+def _var_mean_contiguous(x, dim, var, mean, N, correction):
+    """Single-dim contiguous dispatch; returns False when unsupported."""
+    shape = x.shape
+    outer = math.prod(shape[:dim]) if dim else 1
+    inner = math.prod(shape[dim + 1 :])
+    if outer > 65535:
+        return False
+    with torch_device_fn.device(x.device):
+        if inner == 1:
+            block = _tile_pow2(N, 4096)
+            var_mean_shift_rows_kernel[(outer,)](
+                x,
+                var,
+                mean,
+                N,
+                correction,
+                BLOCK_N=block,
+                SINGLE=N <= block,
+                num_warps=4,
+            )
+        else:
+            # Keep at least ~256 programs busy for small outer counts.
+            target = max(1, 256 // outer)
+            bi = min(
+                128,
+                triton.next_power_of_2(inner),
+                max(16, triton.next_power_of_2(triton.cdiv(inner, target))),
+            )
+            br = min(128, max(16, 4096 // bi))
+            br = min(br, _tile_pow2(N, 128))
+            var_mean_shift_cols_kernel[(triton.cdiv(inner, bi), outer)](
+                x,
+                var,
+                mean,
+                N,
+                inner,
+                correction,
+                bi,
+                br,
+                x.numel() >= 2**31,
+                num_warps=4,
+            )
+    return True
+
+
 def _var_mean_forward(x, dim, *, correction, keepdim):
     """Compute variance and mean for FP16, BF16, FP32 or FP64.
 
@@ -230,7 +371,23 @@ def _var_mean_forward(x, dim, *, correction, keepdim):
         fill_scalar_(var, float("nan"))
         fill_scalar_(mean, float("nan"))
         return var, mean
-    x = compress_dims(x, dims) if len(dims) < x.ndim else contiguous_cast(x)
+    # MetaX C550: reducing a contiguous single dimension in place avoids the
+    # dim_compress transpose copy. The trailing dim is a row scan, a middle
+    # dim is a tiled column scan over [outer, N, inner]. Full reductions and
+    # multi-dim reductions keep the split-partial / Welford paths below.
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if len(dims) == 1 and len(dims) < x.ndim:
+        if _var_mean_contiguous(x, dims[0], var, mean, N, correction):
+            return var, mean
+    if len(dims) < x.ndim:
+        x = compress_dims(x, dims)
+        if len(dims) == 1 and _var_mean_contiguous(
+            x, x.ndim - 1, var, mean, N, correction
+        ):
+            return var, mean
+    elif len(dims) > 1:
+        x = contiguous_cast(x)
     # MetaX C550: kernel launches cost ~20 us each on this stack, so for
     # small reductions run the single-CTA Welford kernel instead of the
     # two-kernel split-partial pipeline (one launch, no partial buffers).

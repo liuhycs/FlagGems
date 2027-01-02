@@ -17,7 +17,9 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops.randn import randn_kernel
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
@@ -27,7 +29,41 @@ from flag_gems.utils.random_utils import philox_backend_seed_offset
 from flag_gems.utils.shape_utils import broadcast_shapes, volume
 
 
-def make_zero_plan(*inputs):
+@triton.jit
+def _metax_zero_pair_kernel(a, b, na, nb, BLOCK: tl.constexpr):
+    # Zero-fill two gradient buffers in one launch (normal's backward returns
+    # a zero gradient for each tensor operand).
+    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(a + off, tl.zeros([BLOCK], dtype=a.dtype.element_ty), mask=off < na)
+    tl.store(b + off, tl.zeros([BLOCK], dtype=b.dtype.element_ty), mask=off < nb)
+
+
+def _metax_zero_plan(*inputs):
+    specs = tuple((tuple(x.shape), x.dtype, x.device, x.numel()) for x in inputs)
+    if len(specs) == 2:
+        counts = tuple(count for *_, count in specs)
+        largest = max(counts) if counts else 0
+        size = 4096 if largest > 1 << 20 else 1024
+        grid = triton.cdiv(largest, size) if largest else 0
+        fill = (
+            PreparedLaunch(_metax_zero_pair_kernel, grid, (counts[0], counts[1], size))
+            if grid
+            else None
+        )
+
+        def backward():
+            with torch_device_fn.device(specs[0][2]):
+                out_a = torch.empty(specs[0][0], dtype=specs[0][1], device=specs[0][2])
+                out_b = torch.empty(specs[1][0], dtype=specs[1][1], device=specs[1][2])
+                if fill is not None:
+                    fill(out_a, out_b)
+                return out_a, out_b
+
+        return backward
+    return _make_zero_plan_generic(*inputs)
+
+
+def _make_zero_plan_generic(*inputs):
     specs = tuple((tuple(x.shape), x.dtype, x.device, x.numel()) for x in inputs)
     fills = tuple(
         PreparedLaunch(
@@ -49,6 +85,12 @@ def make_zero_plan(*inputs):
         return tuple(outputs)
 
     return backward
+
+
+if runtime.device.vendor_name == "metax":
+    make_zero_plan = _metax_zero_plan
+else:
+    make_zero_plan = _make_zero_plan_generic
 
 
 logger = logging.getLogger(__name__)
