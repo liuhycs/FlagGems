@@ -32,7 +32,22 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
+_IS_ASCEND = tl.constexpr(runtime_device.vendor_name == "ascend")
+
+
+@triton.jit
+def _round_to_bfloat16(x):
+    # Round-to-nearest-even to bf16 in the fp32 bit representation.  On Ascend
+    # the compiler folds an ``acc.to(bf16).to(fp32)`` round-trip away when the
+    # result feeds the bias add, so the round-trip is spelled out with bit ops
+    # (the same workaround addcdiv uses).
+    bits = x.to(tl.int32, bitcast=True)
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & -0x10000
+    is_nan = (bits & 0x7FFFFFFF) > 0x7F800000
+    return tl.where(is_nan, x, rounded.to(tl.float32, bitcast=True))
 
 
 @triton.jit
@@ -193,7 +208,17 @@ def _conv_kernel(
         # round-trip instead of a single fused fp32 accumulate + bias + cast,
         # which is what makes bias-bearing reduced-precision workloads drift.
         bv = tl.load(b_ptr + co_g, mask=mask_n, other=0.0).to(tl.float32)
-        acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[None, :]
+        out_ty = out_ptr.dtype.element_ty
+        if _IS_ASCEND and out_ty == tl.bfloat16:
+            # Ascend folds the bf16 round-trip away before arithmetic, so round
+            # through the fp32 bit pattern and add the bias in bf16.
+            acc = _round_to_bfloat16(acc).to(out_ty) + bv[None, :].to(out_ty)
+        elif _IS_ASCEND:
+            # fp32: the round-trip is a no-op; fp16: the add in the output
+            # dtype matches the round-then-add reference without extra work.
+            acc = acc.to(out_ty) + bv[None, :].to(out_ty)
+        else:
+            acc = acc.to(out_ty).to(tl.float32) + bv[None, :]
 
     ooff = (
         (bidx * out_ns)[:, None]
