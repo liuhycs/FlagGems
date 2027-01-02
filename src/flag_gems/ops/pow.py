@@ -117,7 +117,16 @@ def tensor_tensor_gradient(x, exponent, result, g):
     return (dx, de)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")])
+@pointwise_dynamic(
+    promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")],
+    # A single derivative still exceeds the Ascend 910B unified buffer at 512
+    # for 16-bit dense tiles; match the fused gradient's 256-element tile.
+    config=(
+        replace(get_codegen_config(), max_tile_size=256)
+        if device.vendor_name == "ascend"
+        else None
+    ),
+)
 @triton.jit
 def tensor_tensor_base_gradient(x, exponent, g):
     dtype: tl.constexpr = g.dtype
@@ -129,7 +138,15 @@ def tensor_tensor_base_gradient(x, exponent, g):
     return tl.where(e == 0, 0, g.to(compute) * scale).to(dtype)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG")])
+@pointwise_dynamic(
+    promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG")],
+    # See tensor_tensor_base_gradient: keep the 16-bit Ascend tile within UB.
+    config=(
+        replace(get_codegen_config(), max_tile_size=256)
+        if device.vendor_name == "ascend"
+        else None
+    ),
+)
 @triton.jit
 def tensor_tensor_exponent_gradient(x, exponent, result, g):
     dtype: tl.constexpr = g.dtype
