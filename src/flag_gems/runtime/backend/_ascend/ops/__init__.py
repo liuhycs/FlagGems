@@ -22,6 +22,10 @@ from ._adaptive_avg_pool3d_backward import (
 )
 from ._add_relu import _add_relu
 from ._conj_copy import _conj_copy, _conj_copy_out
+from ._convert_indices_from_csr_to_coo import (
+    _convert_indices_from_csr_to_coo,
+    _convert_indices_from_csr_to_coo_out,
+)
 from ._convolution_double_backward import _convolution_double_backward
 from ._cummin_helper import _cummin_helper
 from ._cummin_helper import _cummin_helper as cummin_helper
@@ -734,6 +738,8 @@ __all__ = [
     "_aminmax_out",
     "_conj_copy",
     "_conj_copy_out",
+    "_convert_indices_from_csr_to_coo",
+    "_convert_indices_from_csr_to_coo_out",
     "_convolution_double_backward",
     "_cummin_helper",
     "_dyn_quant_matmul_4bit",
