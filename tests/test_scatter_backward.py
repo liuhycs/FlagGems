@@ -352,10 +352,13 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
         p = dict(
             op="scatter", dim=dim, index=index, reduce=reduction, include_self=include
         )
-        if x.device.type in ("musa", "npu") and len(set(ranks)) > 1:
-            # The native ACL and muDNN calls require equal ranks. Only
-            # normalize the device oracle. Keep the original shapes for
-            # FlagGems and the independent CPU forward and VJP below.
+        if x.device.type in ("musa", "npu") and (
+            len(set(ranks)) > 1 or x.device.type == "musa"
+        ):
+            # The native ACL and muDNN calls require equal ranks, and muDNN
+            # does not support 0-d destinations at all. Only normalize the
+            # device oracle. Keep the original shapes for FlagGems and the
+            # independent CPU forward and VJP below.
             expected = forward(
                 [ref.reshape(1) for ref in refs], dict(p, index=index.reshape(1))
             ).reshape(x.shape)

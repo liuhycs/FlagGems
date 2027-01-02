@@ -3180,6 +3180,7 @@ _FULL_CONFIG = (
             if scatter is _ops.scatter
             or vendor_name == "ascend"
             or scatter.__module__.endswith("gcu300.ops.scatter")
+            or scatter.__module__.endswith("_mthreads.ops.scatter")
             else ()
         ),
     ),

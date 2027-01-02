@@ -319,6 +319,7 @@ from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8  # noqa: F401
 from .round_ import round_
 from .router_gemm import router_gemm
 from .scaled_grouped_mm import scaled_grouped_mm
+from .scatter import scatter, scatter_
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .silu_backward import silu_backward
 from .softmax_backward_out import softmax_backward_out
@@ -704,6 +705,8 @@ __all__ = [
     "round_",
     "router_gemm",
     "scaled_grouped_mm",
+    "scatter",
+    "scatter_",
     "scatter_reduce",
     "scatter_reduce_",
     "scatter_reduce_out",
