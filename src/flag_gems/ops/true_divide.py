@@ -292,6 +292,10 @@ def run(self, other, *, out=None):
     b_arg = other if b_is_tensor else dest
 
     if flat:
+        from flag_gems.ops.div import _metax_flat_divide
+
+        if _metax_flat_divide(self, other, dest, 0):
+            return dest
         blk = _FLAT_BLOCK
         while blk > n:
             blk //= 2

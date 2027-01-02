@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 import numbers
 from dataclasses import replace
 
@@ -21,6 +22,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device as runtime_device
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 from flag_gems.utils.codegen_config_utils import get_codegen_config
@@ -39,6 +41,306 @@ from flag_gems.utils.triton_lang_extension import div_rn, fmod, trunc
 logger = logging.getLogger(__name__)
 
 _NVIDIA_TRUE_DIV_RN = tl.constexpr(runtime_device.vendor_name == "nvidia")
+
+
+# ---------------------------------------------------------------------------
+# MetaX C550 flat fast path
+# ---------------------------------------------------------------------------
+# The generic pointwise kernels materialise each tile through block pointers
+# and a grid-stride loop; on C550 that costs 1-4x more than a flat kernel
+# issuing one unmasked load/store per 1024-element tile with num_warps=4
+# (and up to 6x on the 1G shapes).  Gated on the metax vendor so every other
+# backend keeps the existing kernels.
+_METAX = runtime_device.vendor_name == "metax"
+_METAX_BLOCK = 1024
+_METAX_SCALAR_BLOCK = 2048
+_METAX_WARPS = 4
+_METAX_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_METAX_PLANS = {}
+_METAX_DRIVER = None
+_METAX_KNOBS = None
+# C550's tensor/scalar division lowers to an approximate reciprocal product
+# and is not correctly rounded.  One FMA Newton step on a scalar whose
+# reciprocal is normal in fp32 reproduces the correctly rounded quotient bit
+# for bit; outside this range div_rn is used.
+_METAX_RECIP_MIN = 1e-12
+_METAX_RECIP_MAX = 1e12
+try:  # low-overhead launch path (see _metax_launch)
+    from triton import knobs as _triton_knobs
+    from triton.runtime import driver as _triton_driver
+except Exception:  # pragma: no cover
+    _triton_knobs = None
+    _triton_driver = None
+
+
+@triton.jit
+def _metax_floor_value(x, y, q):
+    # floor(x / y) from a correctly rounded fp32 quotient q.  One FMA residual
+    # decides the -1 step; the +1 step only triggers when the true quotient
+    # sits on an integer boundary wider than an fp32 ulp, so it is checked
+    # with a second residual against qf + 1.
+    inf = float("inf")
+    qf = tl.floor(q)
+    rem = tl.math.fma(-qf, y, x)
+    down = (rem != 0.0) & ((rem < 0.0) != (y < 0.0))
+    rn = tl.math.fma(-(qf + 1.0), y, x)
+    up = (rn == 0.0) | ((rn < 0.0) == (y < 0.0))
+    res = tl.where(down, qf - 1.0, tl.where(up, qf + 1.0, qf))
+    res = tl.where(tl.abs(x) == inf, tl.where(y == 0.0, q, float("nan")), res)
+    opposite = (x < 0.0) != (y < 0.0)
+    yinf = tl.where(
+        x != x, float("nan"), tl.where(x == 0.0, q, tl.where(opposite, -1.0, 0.0))
+    )
+    res = tl.where(tl.abs(y) == inf, yinf, res)
+    return tl.where((x != x) | (y != y), float("nan"), res)
+
+
+@triton.jit
+def _metax_trunc_value(q):
+    return tl.where(q >= 0.0, tl.floor(q), tl.ceil(q))
+
+
+@triton.jit
+def _metax_quotient(x, val, inv, NEWTON: tl.constexpr):
+    if NEWTON:
+        q = x * inv
+        r = tl.where(tl.abs(q) < float("inf"), tl.math.fma(-q, val, x), 0.0)
+        q = tl.math.fma(r, inv, q)
+        q = tl.where((x == 0.0) & (val == val), x * tl.where(val < 0.0, -1.0, 1.0), q)
+    else:
+        q = div_rn(x, val)
+    return q
+
+
+@triton.jit(do_not_specialize=["n", "val", "inv"])
+def _metax_div_flat_kernel(
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    n,
+    val,
+    inv,
+    BLOCK: tl.constexpr,
+    MODE: tl.constexpr,
+    A_SCALAR: tl.constexpr,
+    B_SCALAR: tl.constexpr,
+    B_ONE_ELEM: tl.constexpr,
+    NEWTON: tl.constexpr,
+    INT64: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if INT64:
+        base = pid.to(tl.int64) * BLOCK
+        offs = base + tl.arange(0, BLOCK).to(tl.int64)
+    else:
+        base = pid * BLOCK
+        offs = base + tl.arange(0, BLOCK)
+    full = base + BLOCK <= n
+    if full:
+        if A_SCALAR:
+            x = val
+        else:
+            x = tl.load(x_ptr + offs).to(tl.float32)
+        if B_SCALAR:
+            y = val
+        elif B_ONE_ELEM:
+            y = tl.load(y_ptr).to(tl.float32)
+        else:
+            y = tl.load(y_ptr + offs).to(tl.float32)
+        if A_SCALAR:
+            q = x / y
+        elif B_SCALAR:
+            q = _metax_quotient(x, val, inv, NEWTON)
+        elif B_ONE_ELEM:
+            q = div_rn(x, y)
+        else:
+            q = x / y
+        if MODE == 1:
+            z = _metax_trunc_value(q)
+        elif MODE == 2:
+            z = _metax_floor_value(x, y, q)
+        else:
+            z = q
+        tl.store(out_ptr + offs, z.to(out_ptr.dtype.element_ty))
+    else:
+        mask = offs < n
+        if A_SCALAR:
+            x = val
+        else:
+            x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if B_SCALAR:
+            y = val
+        elif B_ONE_ELEM:
+            y = tl.load(y_ptr).to(tl.float32)
+        else:
+            y = tl.load(y_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+        if A_SCALAR:
+            q = x / y
+        elif B_SCALAR:
+            q = _metax_quotient(x, val, inv, NEWTON)
+        elif B_ONE_ELEM:
+            q = div_rn(x, y)
+        else:
+            q = x / y
+        if MODE == 1:
+            z = _metax_trunc_value(q)
+        elif MODE == 2:
+            z = _metax_floor_value(x, y, q)
+        else:
+            z = q
+        tl.store(out_ptr + offs, z.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _metax_scalar_value(scalar):
+    """Return (fp32 value, reciprocal, use_newton) for a finite scalar."""
+    try:
+        value = float(scalar)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    value32 = float(torch.tensor(value, dtype=torch.float32).item())
+    if not math.isfinite(value32):
+        return None
+    if value32 != 0.0 and _METAX_RECIP_MIN <= abs(value32) <= _METAX_RECIP_MAX:
+        return value32, 1.0 / value32, True
+    return value32, 0.0, False
+
+
+def _metax_launch(x_arg, y_arg, out, n, val, inv, mode, a_scalar, b_scalar, b_one):
+    global _METAX_DRIVER, _METAX_KNOBS
+    # Low-precision scalar tiles need a wider block to saturate memory; the
+    # floor/trunc kernels keep the narrower tile.
+    if mode == 0 and b_scalar and out.dtype in (torch.float16, torch.bfloat16):
+        blk = _METAX_SCALAR_BLOCK
+    else:
+        blk = _METAX_BLOCK
+    while blk > n and blk > 16:
+        blk //= 2
+    grid = triton.cdiv(n, blk)
+    int64 = n > 2**31 - 1
+    newton = b_scalar and inv != 0.0
+    dev = out.device.index
+    if dev is None:
+        dev = torch_device_fn.current_device()
+    key = (
+        dev,
+        x_arg.dtype,
+        out.dtype,
+        blk,
+        int64,
+        mode,
+        a_scalar,
+        b_scalar,
+        b_one,
+        newton,
+    )
+    entry = _METAX_PLANS.get(key)
+    if entry is None:
+        # Compile without launching: the x_arg == out in-place plans must run
+        # the kernel exactly once per call.
+        compiled = _metax_div_flat_kernel.warmup(
+            x_arg,
+            y_arg,
+            out,
+            n,
+            val,
+            inv,
+            BLOCK=blk,
+            MODE=mode,
+            A_SCALAR=a_scalar,
+            B_SCALAR=b_scalar,
+            B_ONE_ELEM=b_one,
+            NEWTON=newton,
+            INT64=int64,
+            num_warps=_METAX_WARPS,
+            grid=(grid,),
+        )
+        compiled._init_handles()
+        if _METAX_DRIVER is None:
+            _METAX_DRIVER = _triton_driver
+            _METAX_KNOBS = _triton_knobs
+        entry = (
+            compiled.run,
+            compiled.function,
+            compiled.packed_metadata,
+            (blk, mode, a_scalar, b_scalar, b_one, newton, int64),
+        )
+        if len(_METAX_PLANS) >= 256:
+            _METAX_PLANS.clear()
+        _METAX_PLANS[key] = entry
+    run, fn, meta, consts = entry
+    stream = _METAX_DRIVER.active.get_current_stream(dev)
+    run(
+        grid,
+        1,
+        1,
+        stream,
+        fn,
+        meta,
+        None,
+        _METAX_KNOBS.runtime.launch_enter_hook,
+        _METAX_KNOBS.runtime.launch_exit_hook,
+        x_arg,
+        y_arg,
+        out,
+        n,
+        val,
+        inv,
+        *consts,
+    )
+
+
+def _metax_flat_divide(A, B, output, mode):
+    """Flat C550 fast path for contiguous float division; True if handled."""
+    if not _METAX or _triton_driver is None:
+        return False
+    if output.dtype not in _METAX_FLOAT_DTYPES or output.ndim == 0:
+        return False
+    n = output.numel()
+    if n == 0 or not output.is_contiguous():
+        return False
+    a_tensor = isinstance(A, torch.Tensor)
+    b_tensor = isinstance(B, torch.Tensor)
+    if a_tensor and b_tensor:
+        if not (A.is_contiguous() and B.is_contiguous()):
+            return False
+        if A.dtype != output.dtype or B.dtype != output.dtype:
+            return False
+        if A.shape != output.shape:
+            return False
+        if B.shape == output.shape:
+            _metax_launch(A, B, output, n, 0.0, 0.0, mode, False, False, False)
+            return True
+        if B.numel() == 1:
+            _metax_launch(A, B, output, n, 0.0, 0.0, mode, False, False, True)
+            return True
+        return False
+    if a_tensor:
+        if not isinstance(B, numbers.Real) or isinstance(B, bool):
+            return False
+        if not A.is_contiguous():
+            return False
+        if A.shape != output.shape or A.dtype != output.dtype:
+            return False
+        info = _metax_scalar_value(B)
+        if info is None:
+            return False
+        val, inv, _ = info
+        _metax_launch(A, output, output, n, val, inv, mode, False, True, False)
+        return True
+    if b_tensor:
+        if not isinstance(A, numbers.Real) or isinstance(A, bool):
+            return False
+        if not B.is_contiguous():
+            return False
+        if B.shape != output.shape or B.dtype != output.dtype:
+            return False
+        info = _metax_scalar_value(A)
+        if info is None:
+            return False
+        val, _, _ = info
+        _metax_launch(B, B, output, n, val, 0.0, mode, True, False, False)
+        return True
+    return False
 
 
 @pointwise_dynamic(
@@ -347,6 +649,13 @@ def _real_divide(A, B, mode, out=None, *, resize=False):
     if result == torch.bool:
         raise NotImplementedError("rounded division is not implemented for Bool")
     output = pointwise_output((A, B), result, out, resize=resize)
+    if (
+        _METAX
+        and result == output.dtype
+        and compute in _METAX_FLOAT_DTYPES
+        and _metax_flat_divide(A, B, output, mode)
+    ):
+        return output
     if (
         runtime_device.vendor_name == "ascend"
         and compute == result == output.dtype == torch.float64

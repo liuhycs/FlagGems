@@ -371,6 +371,11 @@ def run(self, other):
     if n == 0:
         return self
 
+    from flag_gems.ops.div import _metax_flat_divide
+
+    if _metax_flat_divide(self, other, self, 0):
+        return self
+
     # Linear kernels ignore strides and can overwrite elements outside a view.
     if not self.is_contiguous():
         return _div_true_divide_(self, other)
