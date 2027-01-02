@@ -16,11 +16,41 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 logger = logging.getLogger(__name__)
+
+_FLIP_BLOCK = 4096
+
+
+@triton.jit
+def _flip_flat_kernel(inp_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+    """Reverse the whole flat buffer (all non-degenerate dims flipped)."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    src = n_elements - 1 - offs
+    tl.store(out_ptr + offs, tl.load(inp_ptr + src, mask=mask), mask=mask)
+
+
+@triton.jit
+def _flip_rows_kernel(inp_ptr, out_ptr, n_rows, inner, n_elements, BLOCK: tl.constexpr):
+    """Reverse the row order, keeping each row's inner layout.
+
+    ``n_rows * inner`` is the element count: flipping every dimension
+    except the last one maps row ``r`` to ``n_rows - 1 - r``.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    row = offs // inner
+    col = offs - row * inner
+    src = (n_rows - 1 - row) * inner + col
+    tl.store(out_ptr + offs, tl.load(inp_ptr + src, mask=mask), mask=mask)
 
 
 @pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "DEFAULT")])
@@ -70,6 +100,30 @@ def _flip_impl(A: torch.Tensor, dims) -> torch.Tensor:
     if n == 0 or A.numel() <= 1:
         return A.clone()
     out = torch.empty_like(A)
+
+    # Dense, contiguous input: flipping a set of leading dimensions (and/or
+    # the trailing one) reduces to reversing the row order or the whole flat
+    # buffer, avoiding the expensive generic N-D strided copy.
+    if A.is_contiguous() and A.dtype not in (torch.complex64, torch.complex128):
+        flip_dims_eff = [
+            d
+            for d in range(A.ndim)
+            if flip_dims_b[d] and A.size(d) > 1 and A.stride(d) != 0
+        ]
+        numel = A.numel()
+        block = min(_FLIP_BLOCK, triton.next_power_of_2(numel))
+        with torch_device_fn.device(A.device):
+            if flip_dims_eff == list(range(A.ndim)):
+                _flip_flat_kernel[(triton.cdiv(numel, block),)](A, out, numel, block)
+                return out
+            if flip_dims_eff == list(range(A.ndim - 1)) and A.ndim > 1:
+                inner = A.shape[-1]
+                n_rows = numel // inner
+                _flip_rows_kernel[(triton.cdiv(numel, block),)](
+                    A, out, n_rows, inner, numel, block
+                )
+                return out
+
     # a flipped view of A
     flipped_A = StridedBuffer(A, strides=strides, offset=offset)
 
