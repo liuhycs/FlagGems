@@ -163,7 +163,7 @@ from .argmin import argmin
 from .argsort import argsort
 from .atan2 import atan2
 from .atan2_ import atan2_
-from .avg_pool2d import avg_pool2d_backward
+from .avg_pool2d import avg_pool2d, avg_pool2d_backward
 from .batch_norm import batch_norm, batch_norm_backward
 from .bf16_sort import sort_stable
 from .bucketize import bucketize
@@ -527,6 +527,7 @@ __all__ = [
     "argsort",
     "atan2",
     "atan2_",
+    "avg_pool2d",
     "avg_pool2d_backward",
     "batch_norm",
     "batch_norm_backward",

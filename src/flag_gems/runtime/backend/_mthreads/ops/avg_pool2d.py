@@ -24,12 +24,141 @@ import triton
 import triton.language as tl
 import torch
 from flag_gems.ops.avg_pool2d import _parse_pool_params
+from flag_gems.ops.avg_pool2d import avg_pool2d as _generic_avg_pool2d
 from flag_gems.ops.avg_pool2d import avg_pool2d_backward as _generic_avg_pool2d_backward
+from flag_gems.ops.avg_pool2d import pool2d_output_size as _pool2d_output_size
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 # isort: on
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _avg_pool2d_k3s2p1_kernel(
+    input_ptr,
+    output_ptr,
+    total,
+    in_h: tl.constexpr,
+    in_w: tl.constexpr,
+    out_h: tl.constexpr,
+    out_w: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Forward 3x3/stride-2/pad-1 average pool on a flat output tile.
+
+    The MTT receiver rejects vector integer modulo/division, so the general
+    kernel's 9-tap (kh, kw) double loop over the output tile is rewritten into
+    9 direct loads at fixed offsets from the (2*oh-1, 2*ow-1) window origin,
+    with the row and column boundary masks factored out of the tap loop.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < total
+    ow = offs % out_w
+    t = offs // out_w
+    oh = t % out_h
+    nc = t // out_h
+    ih0 = oh * 2 - 1
+    iw0 = ow * 2 - 1
+    b0 = nc * (in_h * in_w) + ih0 * in_w + iw0
+    b1 = b0 + in_w
+    b2 = b1 + in_w
+    r0 = (ih0 >= 0) & (ih0 < in_h)
+    r1 = (ih0 >= -1) & (ih0 < in_h - 1)
+    r2 = (ih0 >= -2) & (ih0 < in_h - 2)
+    c0 = (iw0 >= 0) & (iw0 < in_w)
+    c1 = (iw0 >= -1) & (iw0 < in_w - 1)
+    c2 = (iw0 >= -2) & (iw0 < in_w - 2)
+    acc = tl.load(input_ptr + b0, mask=mask & r0 & c0, other=0.0).to(tl.float32)
+    acc += tl.load(input_ptr + b0 + 1, mask=mask & r0 & c1, other=0.0).to(tl.float32)
+    acc += tl.load(input_ptr + b0 + 2, mask=mask & r0 & c2, other=0.0).to(tl.float32)
+    acc += tl.load(input_ptr + b1, mask=mask & r1 & c0, other=0.0).to(tl.float32)
+    acc += tl.load(input_ptr + b1 + 1, mask=mask & r1 & c1, other=0.0).to(tl.float32)
+    acc += tl.load(input_ptr + b1 + 2, mask=mask & r1 & c2, other=0.0).to(tl.float32)
+    acc += tl.load(input_ptr + b2, mask=mask & r2 & c0, other=0.0).to(tl.float32)
+    acc += tl.load(input_ptr + b2 + 1, mask=mask & r2 & c1, other=0.0).to(tl.float32)
+    acc += tl.load(input_ptr + b2 + 2, mask=mask & r2 & c2, other=0.0).to(tl.float32)
+    tl.store(
+        output_ptr + offs,
+        (acc / 9.0).to(output_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def avg_pool2d(
+    input: torch.Tensor,
+    kernel_size,
+    stride=None,
+    padding=0,
+    ceil_mode=False,
+    count_include_pad=True,
+    divisor_override=None,
+):
+    logger.debug("GEMS_MTHREADS AVG_POOL2D")
+    if divisor_override is not None and divisor_override == 0:
+        raise ValueError("divisor_override cannot be zero")
+
+    kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w = _parse_pool_params(
+        kernel_size, stride, padding
+    )
+    in_h, in_w = input.shape[-2], input.shape[-1]
+    out_h = _pool2d_output_size(in_h, kernel_h, stride_h, padding_h, 1, ceil_mode)
+    out_w = _pool2d_output_size(in_w, kernel_w, stride_w, padding_w, 1, ceil_mode)
+    fast_path = (
+        input.device.type == "musa"
+        and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and input.dim() in (3, 4)
+        and input.is_contiguous()
+        and input.numel() < 2**31
+        and kernel_h == 3
+        and kernel_w == 3
+        and stride_h == 2
+        and stride_w == 2
+        and padding_h == 1
+        and padding_w == 1
+        and count_include_pad
+        and divisor_override is None
+        and not ceil_mode
+        and out_h > 0
+        and out_w > 0
+    )
+    if not fast_path:
+        return _generic_avg_pool2d(
+            input,
+            kernel_size,
+            stride,
+            padding,
+            ceil_mode,
+            count_include_pad,
+            divisor_override,
+        )
+
+    if input.dim() == 4:
+        n, c = input.shape[0], input.shape[1]
+    else:
+        n, c = 1, input.shape[0]
+    output = torch.empty(
+        (*input.shape[:-2], out_h, out_w), device=input.device, dtype=input.dtype
+    )
+    total = n * c * out_h * out_w
+    block = 256
+    num_warps = 4 if input.dtype == torch.bfloat16 and out_h * out_w <= 256 else 8
+    grid = (triton.cdiv(total, block),)
+    with torch_device_fn.device(input.device):
+        _avg_pool2d_k3s2p1_kernel[grid](
+            input,
+            output,
+            total,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            BLOCK=block,
+            num_warps=num_warps,
+        )
+    return output
 
 
 @triton.jit
@@ -630,4 +759,4 @@ def avg_pool2d_backward(
     return grad_input
 
 
-__all__ = ["avg_pool2d_backward"]
+__all__ = ["avg_pool2d", "avg_pool2d_backward"]
