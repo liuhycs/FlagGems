@@ -29,8 +29,15 @@ logger = logging.getLogger(__name__)
 
 MTHREADS_SORT_TUNING = SortTuning(
     fp32_merge_min_n=1024,
-    row_warps_256=4,
+    row_warps_64=8,
+    row_warps_256=8,
     row_warps_512=8,
+    row_warps_1024=8,
+    row_warps_small_narrow=8,
+    row_warps_few_narrow=8,
+    row_warps_few_wide=8,
+    row_warps_many_narrow=8,
+    row_warps_many_wide=8,
     radix16_block=512,
     radix16_large_n=131072,
     radix16_large_block=1024,
@@ -44,6 +51,8 @@ MTHREADS_SORT_TUNING = SortTuning(
     radix32_min_n=65536,
     radix32_max_rows=63,
 )
+# The 1-warp row sorts leave most of a wave idle; 8 warps is faster for
+# every measured shape and never slower for the wide multi-row cases.
 MTHREADS_SORT_OPTIONS = SortImplOptions(
     log_name="MTHREADS",
     key_mode=SORT_KEY_MUSA,
@@ -52,16 +61,34 @@ MTHREADS_SORT_OPTIONS = SortImplOptions(
     radix32_strategy=RADIX_DUAL_INPLACE,
     enable_f32_merge=True,
 )
+# ``enable_f32_merge`` turns a 32-bit sort into three launches (key pack +
+# argsort merge + gather) instead of one packed-row kernel. For a single long
+# row (the common 1-D case, incl. ``unique``'s internal sort) the packed path
+# is at least as fast at every measured length; the f32-key merge still wins
+# for many wide rows, so keep it for those.
+MTHREADS_SORT_OPTIONS_SMALL = SortImplOptions(
+    log_name="MTHREADS",
+    key_mode=SORT_KEY_MUSA,
+    bitonic_64=False,
+    radix16_strategy=RADIX_DUAL_INPLACE,
+    radix32_strategy=RADIX_DUAL_INPLACE,
+    enable_f32_merge=False,
+)
 
 
 def _sort_impl(inp, dim=-1, descending=False, stable=False):
+    # A single row is one long run: avoid the three-launch f32-merge path.
+    # 2-byte types never take it (f32 merge is gated to 4-byte values).
+    options = MTHREADS_SORT_OPTIONS
+    if inp.element_size() == 4 and inp.ndim <= 1:
+        options = MTHREADS_SORT_OPTIONS_SMALL
     return sort_stable_impl(
         inp,
         stable=stable,
         dim=dim,
         descending=descending,
         tuning=MTHREADS_SORT_TUNING,
-        options=MTHREADS_SORT_OPTIONS,
+        options=options,
         f32_merge_argsort_entry=_mthreads_argsort_merge_entry,
     )
 
