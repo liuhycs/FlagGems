@@ -22,8 +22,11 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.copy import copy_
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.memory_overlap import assert_no_overlap
+
+_VENDOR_IS_ILUVATAR = runtime_device.vendor_name == "iluvatar"
 
 
 @triton.jit
@@ -237,6 +240,16 @@ def _cat_run_kernel(
                 dest.copy_(tensor.to(dtype=out.dtype))
             else:
                 copy_(dest, tensor)
+            offset += tensor.shape[dim]
+        return
+    # For a leading-dimension concatenation the destination slices are
+    # contiguous, so a handful of flat copies beat the N-D index kernel
+    # (which pays per-element division/modulo). Tuned on Iluvatar.
+    if dim == 0 and len(A) > 1 and _VENDOR_IS_ILUVATAR:
+        offset = 0
+        for tensor in A:
+            dest = out.narrow(dim, offset, tensor.shape[dim])
+            copy_(dest, tensor)
             offset += tensor.shape[dim]
         return
     BLOCK = 1024
