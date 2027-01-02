@@ -19,6 +19,8 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
+from flag_gems.ops.cumsum import cumsum
+from flag_gems.ops.nonzero import _nonzero_dense
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 
@@ -195,20 +197,31 @@ class NonzeroFunction:
 _nonzero_func = NonzeroFunction()
 
 
-# DispatchKeySet to redispatch to the native ATen implementation,
-# bypassing our registered dispatch override (avoids recursion).
-_FALLBACK_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.CUDA)
-
-
 def nonzero(inp, *, as_tuple=False):
     logger.debug("GEMS_METAX NONZERO")
     if as_tuple:
         # The tuple contract (exact-storage test) requires the generic
         # unbind semantics; the metax triton path provides them directly.
         return _metax_nonzero_impl(inp, as_tuple=True)
-    out = torch.ops.aten.nonzero.default.redispatch(  # allow-torch-compute
-        _FALLBACK_KEYSET, inp
-    )
+    if inp.numel() == 0:
+        out = torch.empty_strided(
+            (0, inp.ndim), (1, 0), dtype=torch.int64, device=inp.device
+        )
+    elif (inp.ndim <= 1 or inp.is_contiguous()) and inp.dtype in (
+        torch.bool,
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ):
+        out = _nonzero_dense(inp, inp.numel(), inp.ndim)
+    else:
+        out = _metax_nonzero_impl(inp, as_tuple=False)
     if out.shape[0] == 0 and out.stride() != (1, out.shape[0]):
         # The MACA kernel gives empty selections stride (1, 1); the generic
         # and CUDA ATen contracts use a zero-sized second axis so that the
@@ -235,7 +248,7 @@ def _metax_nonzero_impl(inp, *, as_tuple=False):
     else:
         flat = inp.contiguous().view(n)
         selected = flat if flat.dtype == torch.bool else flat != 0
-        prefix_sum = selected.cumsum(dim=0, dtype=torch.int64)
+        prefix_sum = cumsum(selected, dim=0, dtype=torch.int64)
         count = int(prefix_sum[-1].item())
         out = torch.empty_strided(
             (count, rank), (1, count), dtype=torch.int64, device=inp.device
