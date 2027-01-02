@@ -190,9 +190,13 @@ def test_upsample_nearest1d_backward_scale_gap(
     input_size = (batch, 3, input_w)
 
     # Native CUDA drops the trailing outputs, so only the CPU kernel is a valid
-    # reference here.
+    # reference here.  torch's CPU bfloat16 kernel can trap on some hosts
+    # (e.g. Kunpeng), so compute that reference in float32 and compare at dtype.
+    ref_input = grad_output.cpu()
+    if dtype == torch.bfloat16:
+        ref_input = ref_input.to(torch.float32)
     reference = torch.ops.aten.upsample_nearest1d_backward.default(
-        grad_output.cpu(), output_size, input_size, scale
+        ref_input, output_size, input_size, scale
     )
     op = flag_gems.upsample_nearest1d_backward
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
