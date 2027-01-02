@@ -23,12 +23,11 @@ from flag_gems import runtime
 from flag_gems.ops.arange import _prepare_arange_args
 from flag_gems.ops.arange import arange_start as default_arange_start
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
 device_ = runtime.device
+
 _SUPPORTED_DTYPES = {
     torch.float16,
     torch.bfloat16,
@@ -36,16 +35,20 @@ _SUPPORTED_DTYPES = {
     torch.int32,
     torch.int64,
 }
-_AUTOTUNE_CONFIGS = [
-    triton.Config({"BLOCK_SIZE": 256}, num_warps=4, num_stages=1),
-    triton.Config({"BLOCK_SIZE": 512}, num_warps=8, num_stages=1),
-    triton.Config({"BLOCK_SIZE": 1024}, num_warps=8, num_stages=1),
-    triton.Config({"BLOCK_SIZE": 2048}, num_warps=8, num_stages=1),
-]
+# Use a fixed configuration instead of an autotuner: the autotuner was choosing
+# the smallest BLOCK_SIZE (256) on this backend, which leaves the store
+# pipeline under-filled and costs ~3x on large tensors.  BLOCK=2048, warps=4
+# saturates the MUSA memory pipeline for every benchmark size (small sizes are
+# launch-bound either way).
+_BLOCK = 2048
+_NUM_WARPS = 4
+# `int32` offsets cap each grid dimension comfortably; the grid limit is far
+# above the 2**31-1 element ceiling of a 32-bit offset.  For larger outputs
+# (rare, and bounded by memory anyway) fall back to the generic op which uses
+# 64-bit offsets.
+_I32_LIMIT = 1 << 31
 
 
-@libentry()
-@triton.autotune(configs=_AUTOTUNE_CONFIGS, key=["n_elements", "USE_INT64"])
 @triton.jit(do_not_specialize=["start", "step"])
 def arange_kernel(
     out_ptr,
@@ -56,11 +59,13 @@ def arange_kernel(
     USE_INT64: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tl.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if USE_INT64:
         offsets = offsets.to(tl.int64)
         n_elements = tl.full((1,), n_elements, tl.int64)
+    else:
+        n_elements = tl.full((1,), n_elements, tl.int32)
     mask = offsets < n_elements
 
     if IS_FLOAT:
@@ -89,7 +94,9 @@ def _use_triton(dtype: torch.dtype, device: torch.device, size: int) -> bool:
         return False
     if dtype not in _SUPPORTED_DTYPES:
         return False
-    return size > 0
+    if size <= 0 or size > _I32_LIMIT:
+        return False
+    return True
 
 
 def _launch_triton_kernel(
@@ -101,7 +108,7 @@ def _launch_triton_kernel(
     is_float_dtype: bool,
     use_int64: bool,
 ):
-    grid = lambda meta: (triton.cdiv(size, meta["BLOCK_SIZE"]),)
+    grid = (triton.cdiv(size, _BLOCK),)
     with torch_device_fn.device(out.device):
         arange_kernel[grid](
             out,
@@ -110,6 +117,9 @@ def _launch_triton_kernel(
             size,
             IS_FLOAT=is_float_dtype,
             USE_INT64=use_int64,
+            BLOCK_SIZE=_BLOCK,
+            num_warps=_NUM_WARPS,
+            num_stages=1,
         )
     return out
 
