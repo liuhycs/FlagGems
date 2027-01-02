@@ -19,11 +19,34 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
 
 _pow = tl_extra_shim.pow
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _pow_native(x, y):
+    return _pow(x, y)
+
+
+def _select_pow_kernel(x):
+    """Pick the fp32 exponentiation routine for the floating-point path.
+
+    The Ascend CANN libdevice ``pow`` is off by up to ~8.5e-6 relative error,
+    past this operator's fp32 tolerance (1.3e-6) for the larger exponents of a
+    64-column Vandermonde matrix.  Its double-float log2/exp2 implementation
+    computes ``x**p`` to ~1 ULP; it only targets fp32, so fp16/bf16 (upcast to
+    fp32 for the power and rounded on store) keep the native fast path as the
+    reduced precision swamps the difference.
+    """
+    if runtime_device.vendor_name == "ascend" and x.dtype == torch.float32:
+        from flag_gems.runtime.backend._ascend.ops.pow import _accurate_powf
+
+        return _accurate_powf
+    return _pow_native
 
 
 @libentry()
@@ -75,6 +98,7 @@ def vander_kernel(
     COMPUTE_DTYPE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    POW_FN: tl.constexpr,
 ):
     # Floating-point path: out[i, j] = x[i]^p with p = j (increasing) or N-1-j.
     # Computing in COMPUTE_DTYPE (fp64 for fp64 inputs, otherwise fp32) preserves
@@ -93,7 +117,7 @@ def vander_kernel(
         powers = N - 1 - cols
     powers = powers.to(COMPUTE_DTYPE)
 
-    result = _pow(x_vals[:, None], powers[None, :])
+    result = POW_FN(x_vals[:, None], powers[None, :])
 
     mask_n = cols < N
     mask = mask_m[:, None] & mask_n[None, :]
@@ -198,6 +222,7 @@ def vander(x, N=None, increasing=False):
     BLOCK_N = 32
     if x.is_floating_point():
         compute_dtype = tl.float64 if x.dtype == torch.float64 else tl.float32
+        pow_fn = _select_pow_kernel(x)
         grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
         vander_kernel[grid](
             x,
@@ -209,6 +234,7 @@ def vander(x, N=None, increasing=False):
             COMPUTE_DTYPE=compute_dtype,
             BLOCK_M=BLOCK_M,
             BLOCK_N=BLOCK_N,
+            POW_FN=pow_fn,
         )
     else:
         grid = (triton.cdiv(M, BLOCK_M),)

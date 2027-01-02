@@ -71,7 +71,11 @@ def _wrapped_linear_prepack_kernel(
         mask=weight_mask,
         other=0.0,
     ).to(tl.float32)
-    quantized = _round_half_to_even(values / scale) + zero_point
+    # ATen's quantize_per_tensor (qint8) computes nearbyint(x / scale +
+    # zero_point) and only then clamps: the zero point participates in the
+    # ties-to-even rounding, so rounding x / scale first and adding the zero
+    # point afterwards is off by one on exact half-way values.
+    quantized = _round_half_to_even(values / scale + zero_point)
     quantized = tl.minimum(tl.maximum(quantized, -128.0), 127.0)
     tl.store(packed_weight + offsets, quantized.to(tl.int8), mask=weight_mask)
 

@@ -210,7 +210,19 @@ def test_accuracy_shape_as_tensor_quantized_and_pinned():
     dev = flag_gems.device
     q = torch.quantize_per_tensor(torch.randn(2, 3, device=dev), 0.1, 10, torch.quint8)
     res_q = flag_gems.shape_as_tensor(q)
-    ref_q = torch.ops.aten._shape_as_tensor(utils.to_reference(q))
+    try:
+        ref_q = torch.ops.aten._shape_as_tensor(utils.to_reference(q))
+    except NotImplementedError:
+        # Some device backends (e.g. Ascend's Quantizednpu key) cannot copy a
+        # quantized tensor to the CPU: torch_npu has no aten::empty_quantized
+        # allocator for it. Build the CPU reference from the tensor metadata
+        # instead -- shape is what this metadata op returns and it does not
+        # depend on the values or the quantizer.
+        ref_q = torch.ops.aten._shape_as_tensor(
+            torch.quantize_per_tensor(
+                torch.zeros(tuple(q.shape)), q.q_scale(), q.q_zero_point(), q.dtype
+            )
+        )
     assert res_q.tolist() == [2, 3]
     utils.gems_assert_equal(res_q, ref_q)
 
@@ -278,7 +290,10 @@ def test_accuracy_shape_as_tensor_dispatch_sentinel():
         return flag_gems.shape_as_tensor(self)
 
     lib = torch.library.Library("aten", "IMPL")
-    backend = "PrivateUse1" if flag_gems.vendor_name == "mthreads" else "CUDA"
+    # Register the sentinel on the backend's own dispatch keys: PrivateUse1
+    # backends (Ascend npu, MUSA, ...) are never reached through the fixed
+    # CUDA keys.
+    backend = flag_gems.backend_info.dispatch_key
     for key in (backend, f"Sparse{backend}", f"SparseCsr{backend}"):
         lib.impl("_shape_as_tensor", sentinel, key)
 

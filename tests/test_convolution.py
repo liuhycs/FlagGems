@@ -167,13 +167,22 @@ def test_convolution(case):
     ref_inp = utils.to_reference(inp)
     ref_weight = utils.to_reference(weight)
     ref_bias = utils.to_reference(bias) if bias is not None else None
+    # CPU oneDNN fp16 convolution accumulates in fp16, which on a 27-element
+    # reduction drifts by up to ~0.06 (relative ~0.4), far coarser than the
+    # kernel's fp32 accumulation and than ATen's low-precision path (fp16
+    # storage, fp32 accumulation, round once).  Compute the CPU reference from
+    # fp32 operands and round once to the operand dtype so it is that path.
+    conv_inp, conv_weight = ref_inp, ref_weight
+    if utils.TO_CPU and dtype in (torch.float16, torch.bfloat16):
+        conv_inp = ref_inp.float()
+        conv_weight = ref_weight.float()
     # Round before adding the bias, the same order the kernel uses.  Folding
     # the bias into the convolution call instead would add it at accumulator
     # precision and round once at the end, which can differ by 1 ULP in
     # fp16/bf16 and is only invisible when the reference also runs on the GPU.
     ref = torch.ops.aten.convolution.default(
-        ref_inp,
-        ref_weight,
+        conv_inp,
+        conv_weight,
         None,
         stride,
         padding,
