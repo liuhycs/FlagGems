@@ -319,6 +319,12 @@ def true_divide(self, other, *args, **kwargs):
         return _launch_true_divide(self, other, *args, **kwargs)
 
 
+def true_divide_tensor(A, B):
+    """MUSA specialization of ``aten::true_divide.Tensor``."""
+    logger.debug("GEMS_MTHREADS TRUE_DIVIDE_TENSOR")
+    return true_divide(A, B)
+
+
 def _launch_true_divide(self, other, *args, **kwargs):
     logger.debug("GEMS_MTHREADS TRUE_DIVIDE")
     out = kwargs.pop("out", None)

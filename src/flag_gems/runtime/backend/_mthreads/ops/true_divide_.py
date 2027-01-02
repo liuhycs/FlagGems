@@ -85,6 +85,14 @@ _NO_SPEC = (
 )
 
 
+_SCALAR_NO_SPEC = (
+    ["val"]
+    + [f"d{i}" for i in range(_MAX_RANK)]
+    + [f"ss{i}" for i in range(_MAX_RANK)]
+    + [f"os{i}" for i in range(_MAX_RANK)]
+)
+
+
 @triton.jit
 def _div_flat_kernel(self_ptr, other_ptr, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
@@ -245,7 +253,7 @@ def _div_strided_kernel(
     )
 
 
-@triton.jit(do_not_specialize=_NO_SPEC)
+@triton.jit(do_not_specialize=_SCALAR_NO_SPEC)
 def _div_scalar_flat_kernel(
     self_ptr,
     val,
@@ -542,13 +550,21 @@ def _launch_strided(self, other, n):
 
 def _launch_scalar(self, val, n):
     if self.is_contiguous():
-        _div_scalar_flat_kernel[((n + _BLOCK - 1) // _BLOCK,)](
+        # Small tiles need many programs to occupy the whole device; a single
+        # 1024-wide block on a 4096-element tensor leaves the MUSA cores idle.
+        if n <= 65536:
+            blk = 64
+            warps = 2
+        else:
+            blk = _BLOCK
+            warps = _WARPS
+        _div_scalar_flat_kernel[((n + blk - 1) // blk,)](
             self,
             val,
             n,
-            BLOCK_SIZE=_BLOCK,
+            BLOCK_SIZE=blk,
             USE_I64=n > _INT32_MAX,
-            num_warps=_WARPS,
+            num_warps=warps,
         )
         return
     dims, ss = _collapse_self(self)
@@ -633,23 +649,12 @@ def true_divide_(self, other):
 
 def true_divide_tensor_(A, B):
     logger.debug("GEMS_MTHREADS TRUE_DIVIDE_")
-    # Keep the proven MUSA strided kernel for dense same-dtype BF16 views.
-    # The generic Tensor wrapper otherwise calls its own Python true_divide_
-    # directly, without reaching the registered MUSA specialization.
-    if (
-        _use_triton_kernel(A)
-        and _use_triton_kernel(B)
-        and A.dtype == B.dtype == torch.bfloat16
-        and A.device == B.device
-        and A.layout == B.layout == torch.strided
-        and A.shape == B.shape
-        and 0 < A.ndim <= _MAX_RANK
-        and A.numel() > 0
-        and not A.is_contiguous()
-        and B.is_contiguous()
-        and not (A.is_neg() or B.is_neg() or A.requires_grad or B.requires_grad)
-        and torch._debug_has_internal_overlap(A) == 0
-        and not torch._C._overlaps(A, B)
+    # Route the Tensor-overload in-place true division (which covers both
+    # tensor and scalar divisors: ``x.true_divide_(0.5)`` dispatches to
+    # aten::true_divide_.Tensor) through the MUSA specialization so it uses
+    # the fast flat/scalar kernels instead of the generic launcher.
+    if _use_triton_kernel(A) and (
+        not isinstance(B, torch.Tensor) or _use_triton_kernel(B)
     ):
         return true_divide_(A, B)
     return default_true_divide_tensor_(A, B)

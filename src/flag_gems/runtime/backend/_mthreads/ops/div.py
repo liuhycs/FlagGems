@@ -46,11 +46,26 @@ import triton.language as tl
 from flag_gems.ops.div import true_divide as _common_true_divide
 from flag_gems.ops.div import true_divide_ as _common_true_divide_
 from flag_gems.ops.div import true_divide_out as _common_true_divide_out
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.scalar_promotion import validate_inplace_cast
 from flag_gems.utils.triton_lang_extension import fmod, trunc
 
 logger = logging.getLogger(__name__)
+
+_DIV_SUPPORTED_DTYPES = {
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+}
+_FLOOR_DTYPES = {
+    torch.int16,
+    torch.int32,
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+}
+_INT32_MAX = 0x7FFFFFFF
 
 
 def _is_complex_real_div(A, B):
@@ -100,6 +115,26 @@ def true_divide_out(A, B, out):
         result = _complex_div_real(A, B)
         out.copy_(result)
         return out
+    # Route through the MUSA pointwise kernel: the common implementation
+    # chooses real_div_tensor with div_rn (an fma-refined reciprocal), which is
+    # ~25% slower than a single hardware division on bf16/fp16 large tensors
+    # while the accuracy tolerance is identical.
+    a_ok = isinstance(A, torch.Tensor) and A.device.type == "musa"
+    b_ok = isinstance(B, torch.Tensor) and B.device.type == "musa"
+    if (
+        isinstance(out, torch.Tensor)
+        and out.device.type == "musa"
+        and (a_ok or isinstance(A, (int, float)))
+        and (b_ok or isinstance(B, (int, float)))
+        and (a_ok or b_ok)
+        and out.dtype in _DIV_SUPPORTED_DTYPES
+        and torch.result_type(A, B) == out.dtype
+    ):
+        from flag_gems.runtime.backend._mthreads.ops.true_divide import (
+            _launch_true_divide,
+        )
+
+        return _launch_true_divide(A, B, out=out)
     return _common_true_divide_out(A, B, out)
 
 
@@ -197,6 +232,189 @@ def trunc_div_int_func_scalar_tensor(x, y):
 # fallback issue on mthreads. We reimplement the logic replacing div_rn with
 # standard division (which is correct since (x - remainder) is an exact multiple
 # of y, making standard float division give the exact integer quotient).
+
+# Fast 1D flat kernels for the dense contiguous floor-divide path.
+#
+# The generic pointwise_dynamic wrapper launches through every Triton
+# specialization layer and, more importantly, MUSA lowers integer ``//``/``%``
+# on int16 to an emulated, slow sequence; promoting the operands to int32 and
+# computing the remainder as ``x - q * y`` instead of a second ``%`` is ~1.2x
+# faster.  In-place launches get an explicit ``out_ptr`` when it aliases the
+# input, so Triton's alias-detection pass does not swap the loads for a slower
+# cached-load path.
+
+_MTH_FLOOR_BLOCK = 1024
+_MTH_FLOOR_WARPS = 4
+_MTH_INT32_MAX = 0x7FFFFFFF
+
+
+@triton.jit
+def _mth_int_floordiv32(x, y):
+    # Operates on int32: Triton's ``//`` truncates toward zero, so correct the
+    # sign for opposite-sign operands with a nonzero remainder.  MUSA's int32
+    # ``//`` already returns ATen's CUDA zero-divisor convention (-1 when the
+    # dividend is >= 0, -2 otherwise) without an explicit guard, matching
+    # torch.floor_divide on device.
+    x32 = x.to(tl.int32)
+    y32 = y.to(tl.int32)
+    q = x32 // y32
+    q = tl.where(((x32 - q * y32) != 0) & ((x32 < 0) ^ (y32 < 0)), q - 1, q)
+    return q.to(x.dtype)
+
+
+@triton.jit
+def _mth_float_floordiv_fast(x, y):
+    # fma-refined floor-divide: q = floor(x / y) followed by an exact
+    # residual correction, which is ~3x cheaper than the fmod-based formula.
+    orig_dtype = x.dtype
+    xf = x.to(tl.float32)
+    yf = y.to(tl.float32)
+    q = xf / yf
+    fq = tl.math.floor(q)
+    yneg = yf < 0.0
+    s = tl.where(yneg, -yf, yf)
+    r = tl.math.fma(-fq, yf, xf)
+    rs = tl.where(yneg, -r, r)
+    fq = tl.where(rs < 0.0, fq - 1.0, fq)
+    fq = tl.where(rs >= s, fq + 1.0, fq)
+    r = tl.math.fma(-fq, yf, xf)
+    rs = tl.where(yneg, -r, r)
+    fq = tl.where(rs < 0.0, fq - 1.0, fq)
+    fq = tl.where(rs >= s, fq + 1.0, fq)
+    x0 = xf == 0.0
+    diff = (xf < 0.0) ^ yneg
+    # |x| < |y| and x != 0: true quotient is in (-1, 1), floor is 0 or -1
+    small = (tl.abs(xf) < s) & ~x0
+    fq = tl.where(small, tl.where(diff, -1.0, 0.0), fq)
+    sgn = (xf.to(tl.int32, bitcast=True) ^ yf.to(tl.int32, bitcast=True)) & -2147483648
+    fq = tl.where(x0 & (q == 0.0), sgn.to(tl.float32, bitcast=True), fq)
+    # ATen CPU's fmod-based formula maps non-finite operands to NaN.
+    fin = ((xf - xf) == 0.0) & ((yf - yf) == 0.0)
+    fq = tl.where(~fin, float("nan"), fq)
+    # Division by zero: IEEE x / 0 (signed inf, or NaN for x == 0)
+    out = tl.where(yf == 0.0, q, fq)
+    # Infinite divisor: floor(x / +-inf) is -1 for nonzero finite x whose sign
+    # differs from the divisor's; otherwise the IEEE quotient is already the
+    # right signed zero / NaN.  The fma correction above cannot resolve this
+    # (fma(-0, inf, x) is NaN), so restore it from the plain quotient.
+    yinf = tl.abs(yf) == float("inf")
+    yneg_inf = yf < 0.0
+    xfin = (xf - xf) == 0.0
+    xneg = xf.to(tl.int32, bitcast=True) < 0
+    inf_neg1 = (xf != 0.0) & (xneg != yneg_inf) & xfin
+    out = tl.where(yinf, tl.where(inf_neg1, -1.0, q), out)
+    return out.to(orig_dtype)
+
+
+@triton.jit
+def _mth_floor_flat_kernel(
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    USE_I64: tl.constexpr,
+    IS_INT: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if USE_I64:
+        offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        limit = n_elements.to(tl.int64)
+    else:
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        limit = n_elements
+    mask = offs < limit
+    a = tl.load(a_ptr + offs, mask=mask)
+    b = tl.load(b_ptr + offs, mask=mask)
+    if IS_INT:
+        r = _mth_int_floordiv32(a, b)
+    else:
+        r = _mth_float_floordiv_fast(a, b)
+    tl.store(out_ptr + offs, r, mask=mask)
+
+
+@triton.jit
+def _mth_floor_flat_inplace_kernel(
+    a_ptr,
+    b_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    USE_I64: tl.constexpr,
+    IS_INT: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if USE_I64:
+        offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        limit = n_elements.to(tl.int64)
+    else:
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        limit = n_elements
+    mask = offs < limit
+    a = tl.load(a_ptr + offs, mask=mask)
+    b = tl.load(b_ptr + offs, mask=mask)
+    if IS_INT:
+        r = _mth_int_floordiv32(a, b)
+    else:
+        r = _mth_float_floordiv_fast(a, b)
+    tl.store(a_ptr + offs, r, mask=mask)
+
+
+def _flat_floor_block(n):
+    """Pick the launch tile: small tensors need many CTAs to fill the device."""
+    if n <= 65536:
+        blk = 128
+    else:
+        blk = _MTH_FLOOR_BLOCK
+    while blk > n and blk > 64:
+        blk //= 2
+    return blk
+
+
+def _can_flat_floor(A, B):
+    return (
+        isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.device.type == "musa"
+        and B.device.type == "musa"
+        and A.device == B.device
+        and A.dtype == B.dtype
+        and A.dtype in _FLOOR_DTYPES
+        and A.shape == B.shape
+        and A.is_contiguous()
+        and B.is_contiguous()
+        and A.numel() > 0
+        and A.data_ptr() != B.data_ptr()
+    )
+
+
+def _launch_flat_floor(A, B, out, inplace):
+    n = A.numel()
+    blk = _flat_floor_block(n)
+    grid = ((n + blk - 1) // blk,)
+    is_int = not A.dtype.is_floating_point
+    with torch_device_fn.device(A.device):
+        if inplace:
+            _mth_floor_flat_inplace_kernel[grid](
+                out,
+                B,
+                n,
+                BLOCK=blk,
+                USE_I64=n > _MTH_INT32_MAX,
+                IS_INT=is_int,
+                num_warps=_MTH_FLOOR_WARPS,
+            )
+        else:
+            _mth_floor_flat_kernel[grid](
+                A,
+                B,
+                out,
+                n,
+                BLOCK=blk,
+                USE_I64=n > _MTH_INT32_MAX,
+                IS_INT=is_int,
+                num_warps=_MTH_FLOOR_WARPS,
+            )
+    return out
 
 
 @triton.jit
@@ -309,6 +527,9 @@ def trunc_divide_(A, B):
 def floor_divide(A, B):
     logger.debug("GEMS_MTHREADS FLOOR_DIVIDE")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        if _can_flat_floor(A, B):
+            out = torch.empty_like(A)
+            return _launch_flat_floor(A, B, out, inplace=False)
         return floor_div_func(A, B)
     elif isinstance(A, torch.Tensor):
         return floor_div_func_tensor_scalar(A, B)
@@ -324,6 +545,8 @@ def floor_divide_(A, B):
     if not A.dtype.is_floating_point and not A.dtype.is_complex:
         validate_inplace_cast(A, B, kind="DEFAULT")
     if isinstance(B, torch.Tensor):
+        if _can_flat_floor(A, B):
+            return _launch_flat_floor(A, B, A, inplace=True)
         return floor_div_func(A, B, out0=A)
     else:
         return floor_div_func_tensor_scalar(A, B, out0=A)

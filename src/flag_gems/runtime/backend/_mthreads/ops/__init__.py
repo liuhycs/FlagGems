@@ -347,7 +347,7 @@ from .tile import tile
 from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
-from .true_divide import true_divide
+from .true_divide import true_divide, true_divide_tensor
 from .true_divide_ import true_divide_, true_divide_tensor_
 from .trunc import trunc, trunc_
 from .uniform import uniform
@@ -740,6 +740,7 @@ __all__ = [
     "true_divide",
     "true_divide_",
     "true_divide_out",
+    "true_divide_tensor",
     "true_divide_tensor_",
     "trunc",
     "trunc_",
