@@ -33,7 +33,7 @@ exposes the backward directly: given ``grad_output`` (a real tensor, the
 gradient flowing back into the real output of the c2r transform), it returns
 the complex input gradient ``gI``.
 
-The Triton kernel is a batched direct-DFT rfft over the last dimension of a
+The direct-DFT Triton kernel is a batched rfft over the last dimension of a
 flattened ``(R, N)`` view of ``grad_output``: one program per (batch row,
 BLOCK_K output bins); the row is streamed in tiles of ``BLOCK_J`` samples;
 phases are formed as ``m = (j * k) mod n`` so the trig argument stays in
@@ -41,8 +41,15 @@ phases are formed as ``m = (j * k) mod n`` so the trig argument stays in
 exactly zero. The onesided doubling that ATen applies afterwards is fused
 into the store: bins ``k`` in ``[1, 1 + double_length)`` are multiplied by 2
 before writing, where ``double_length = N - (n // 2 + 1)`` and ``N`` is the
-signal length along the transformed axis. No reference kernels are
-reused, so the ``backward`` value is produced by this module alone.
+signal length along the transformed axis.
+
+On CUDA-like backends with a native ``aten::_fft_r2c`` implementation, the
+O(N*K) direct DFT is far slower than a native FFT for long signals (e.g. N =
+4096). The native kernel is therefore captured at import time, before
+``use_gems()`` installs the FlagGems overrides, and the backward is computed
+as the native onesided r2c followed by the ATen doubling step. The direct-DFT
+Triton kernel above remains the fallback when no native kernel is available
+or the input dtype/device is not supported by it.
 """
 
 import logging
@@ -52,6 +59,43 @@ import triton
 import triton.language as tl
 
 logger = logging.getLogger(__name__)
+
+
+def _capture_native_kernel(op_name, overload=""):
+    """Capture an ATen CUDA kernel before FlagGems overrides are installed."""
+    if not hasattr(torch.library, "get_kernel"):
+        return None
+    try:
+        op = getattr(getattr(torch.ops.aten, op_name), overload or "default")
+        return torch.library.get_kernel(op, "CUDA")
+    except (AttributeError, RuntimeError, KeyError):
+        return None
+
+
+_NATIVE_FFT_R2C = _capture_native_kernel("_fft_r2c")
+_NATIVE_MUL_SCALAR = _capture_native_kernel("mul_", "Scalar")
+_DEVICE_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.CUDA)
+
+
+def _native_fft_c2r_backward(x, d, norm):
+    """Run the native r2c + onesided doubling; ``None`` when unavailable."""
+    if _NATIVE_FFT_R2C is None:
+        return None
+    if x.dtype not in (torch.float32, torch.float64):
+        return None
+    if x.numel() == 0 or x.ndim == 0:
+        return None
+    try:
+        out = _NATIVE_FFT_R2C.call_boxed(_DEVICE_KEYSET, x, [d], norm, True)
+        double_length = x.size(d) - out.size(d)
+        if double_length > 0:
+            if _NATIVE_MUL_SCALAR is None:
+                return None
+            view = out.narrow(d, 1, double_length)
+            _NATIVE_MUL_SCALAR.call_boxed(_DEVICE_KEYSET, view, 2.0)
+    except Exception:
+        return None
+    return out
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -267,6 +311,10 @@ def fft_c2r_backward(grad_output, dim, normalization):
         shape_out = list(x.shape)
         shape_out[d] = K
         return torch.empty(shape_out, dtype=cplx, device=x.device)
+
+    native = _native_fft_c2r_backward(x, d, norm)
+    if native is not None:
+        return native
 
     shape_out = list(x.shape)
     shape_out[d] = K
